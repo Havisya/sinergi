@@ -20,30 +20,22 @@ return [
     */
 
     'allowed_origins' => [
-        // Asal Frontend Pengembangan
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:5174',
-        'http://127.0.0.1:5174',
-        'http://localhost:5175',
-        'http://127.0.0.1:5175',
-        'http://localhost:5176',
-        'http://127.0.0.1:5176',
+    // Production
+    'https://sinergi.ftseisiak.com',
 
-        // Origin lama/default (jika masih digunakan)
-        'http://localhost:3000',
-        'http://127.0.0.1:3000',
-
-        // Origin Backend Laravel (jika backend memanggil dirinya sendiri)
-        // Umumnya tidak perlu disertakan, tapi tidak ada salahnya jika disimpan.
-        'http://127.0.0.1:8000',
-        'http://localhost:8000',
-
-        // Tambahkan pola wildcard untuk pengembangan yang lebih fleksibel (Opsi)
-        // 'http://localhost:*',
-        // 'http://127.0.0.1:*',
+    // Development
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:5174',
+    'http://127.0.0.1:5174',
+    'http://localhost:5175',
+    'http://127.0.0.1:5175',
+    'http://localhost:5176',
+    'http://127.0.0.1:5176',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    
     ],
-
     // Hapus duplikasi 'http://127.0.0.1:5174' yang kedua.
     // Pastikan tidak ada karakter tersembunyi (seperti spasi di akhir baris yang dicantumkan sebagai komentar).
 
