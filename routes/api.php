@@ -24,135 +24,139 @@ use App\Http\Controllers\Api\PasswordResetController;
 |--------------------------------------------------------------------------
 | RUTE PUBLIK (TANPA LOGIN)
 |--------------------------------------------------------------------------
-| Hanya untuk otentikasi dasar (login), request koreksi, dan clock-in/out.
 */
-
-// Test koneksi API
 Route::get('test-json', function () {
     return response()->json(['status' => 'success', 'message' => 'API is working']);
 });
 
-// Otentikasi
 Route::post('/login', [LoginController::class, 'login'])->name('api.login.post');
 Route::get('/login', function () {
     return response()->json(['status' => 'error', 'message' => 'Unauthenticated.'], 401);
 })->name('login');
 
-// Password Reset
 Route::post('forgot-password/send-link', [PasswordResetController::class, 'sendResetLink']);
 Route::post('forgot-password/reset', [PasswordResetController::class, 'reset']);
 
-// Absensi Karyawan (Jika diizinkan tanpa Sanctum)
+// Fallback API
 Route::get('/', function () {
     return response()->json(['status' => 'success', 'message' => 'API is working']);
 });
-Route::post('clockin', [AbsensiController::class, 'clockIn']);
-Route::post('clockout', [AbsensiController::class, 'clockOut']);
-Route::post('absensi/roster-statuses', [AbsensiController::class, 'getRosterStatuses']);
-
-
-// Data Karyawan (Akses publik terbatas, misalnya untuk dropdown/list nama)
-Route::get('karyawan/names-list', [KaryawanController::class, 'getNamesList']);
 
 
 /*
 |--------------------------------------------------------------------------
 | 🔐 RUTE TERLINDUNGI (WAJIB LOGIN DENGAN SANCTUM)
 |--------------------------------------------------------------------------
-| Semua rute administrasi, CRUD data master, dan fitur report HARUS di sini
-| agar `auth()->user()` terisi dan `AuditLog` dapat mendeteksi user.
 */
 Route::middleware('auth:sanctum')->group(function () {
+
+    // =====================================================================
+    // RUTE UJI COBA SEMENTARA (DEBUGGING RBAC)
+    // =====================================================================
+    Route::get('/tes-rbac-admin', function (Request $request) {
+        return response()->json([
+            'status' => 'success',
+            'pesan' => 'Anda berhasil masuk ke area Admin!',
+            'role_anda' => $request->user()->role
+        ]);
+    })->middleware('role:Admin');
+    // =====================================================================
+
+    // =====================================================================
+    // 1. SEMUA ROLE BISA AKSES (Pekerja, Pengawas Fungsi, Manajer, Admin)
+    // =====================================================================
     Route::post('/logout', [LoginController::class, 'logout']);
-
-    // Karyawan & Master Data
-    Route::apiResource('karyawan', KaryawanController::class);
-    Route::apiResource('schedules', ScheduleController::class);
-    Route::post('schedules/daily-update', [ScheduleController::class, 'updateDailyShift']);
-    Route::post('/schedules/bulk-import', [ScheduleController::class, 'bulkImport']);
-    Route::apiResource('overtimes', OvertimeController::class);
-    Route::apiResource('kunjungan-dinas', KunjunganDinasController::class);
-
-    // Konfigurasi Shift
-    Route::prefix('shifts')->group(function () {
-        Route::get('schedules', [ScheduleShiftController::class, 'index']);
-        Route::post('schedules', [ScheduleShiftController::class, 'storeOrUpdate']);
-        Route::delete('schedules/{id}', [ScheduleShiftController::class, 'destroy']);
-    });
-
-    // Absensi Admin & Report
-Route::prefix('absensi')->group(function () {
-    // Rute untuk mendapatkan data absensi (index) bagi Admin
-    Route::get('/', [AbsensiController::class, 'index']);
-    Route::post('koreksi', [AbsensiController::class, 'ajukanKoreksi']);
-
-    Route::get('/fingerprint-logs', [AbsensiController::class, 'getFingerprintLogs']);
-
-        Route::prefix('reports')->group(function () {
-            Route::get('recap', [AbsensiController::class, 'recapReport']);
-            Route::get('daily-matrix', [AbsensiController::class, 'dailyMatrixReport']);
-            Route::get('export-excel', [AbsensiController::class, 'exportExcel']);
-            Route::get('export-daily-matrix', [AbsensiController::class, 'exportDailyMatrix']);
-        });
-    });
-
-    // Cuti & Izin (Manajemen Kuota/Izin oleh Admin)
-    Route::prefix('leave')->group(function () {
-        // Manajemen Kuota
-        Route::get('quotas', [LeaveController::class, 'indexQuotas']);
-        Route::post('quotas', [LeaveController::class, 'storeOrUpdateQuota']);
-        Route::delete('quotas/{nopek}', [LeaveController::class, 'destroyQuota']);
-
-        // Manajemen Izin
-        Route::get('permits', [LeaveController::class, 'indexPermits']);
-        Route::post('permits', [LeaveController::class, 'storeOrUpdatePermit']);
-        Route::delete('permits/{nopek}', [LeaveController::class, 'destroyPermit']);
-    });
-
-    // Approval Request
-    Route::resource('absensi/approval-requests', AttendanceRequestController::class)->except(['show']);    Route::post('absensi/approve/{id}', [AttendanceRequestController::class, 'approve']);
-    Route::post('absensi/reject/{id}', [AttendanceRequestController::class, 'reject']);
-    Route::get('absensi/history', [AttendanceRequestController::class, 'indexHistory']);
-
-    // Dashboard & Dukungan
+    Route::get('/me', [LoginController::class, 'me']);
+    Route::post('clockin', [AbsensiController::class, 'clockIn']);
+    Route::post('clockout', [AbsensiController::class, 'clockOut']);
+    Route::post('absensi/koreksi', [AbsensiController::class, 'ajukanKoreksi']);
+    Route::get('absensi/roster-statuses', [AbsensiController::class, 'getRosterStatuses']);
+    Route::post('/support/submit-ticket', [SupportController::class, 'submitTicket']);
     Route::get('/dashboard/stats', [DashboardController::class, 'getDashboardStats']);
     Route::get('/absensi/active-shifts', [AbsensiController::class, 'getActiveShifts']);
-    Route::post('/support/submit-ticket', [SupportController::class, 'submitTicket']);
 
-    // Setting Perusahaan & Lokasi
-    Route::prefix('settings')->group(function () {
-        Route::get('company', [CompanySettingController::class, 'index']);
-        Route::put('company', [CompanySettingController::class, 'update']);
+    // Data Karyawan (Hanya untuk list nama)
+    Route::get('karyawan/names-list', [KaryawanController::class, 'getNamesList']);
 
-        Route::get('admins', [AdminController::class, 'index']);
-        Route::get('locations', [LocationController::class, 'index']);
-
-        Route::resource('admins', AdminController::class)->only(['store', 'update', 'destroy']);
-        Route::resource('locations', LocationController::class)->only(['store', 'update', 'destroy']);
+    // =====================================================================
+    // 2. PEKERJA, PENGAWAS FUNGSI, ADMIN (Pengajuan Cuti/Izin)
+    // =====================================================================
+    Route::middleware(['role:Pekerja,Pengawas Fungsi,Admin,Super Admin'])->group(function () {
+        Route::resource('absensi/approval-requests', AttendanceRequestController::class)->except(['show']);
     });
 
-    // Audit Logs
-    Route::prefix('audit-logs')->group(function () {
-        Route::get('/', [AuditLogController::class, 'index']);
-        Route::get('/categories', [AuditLogController::class, 'getCategories']);
+    // =====================================================================
+    // 3. PENGAWAS FUNGSI, MANAJER, ADMIN (Approval / Validasi)
+    // =====================================================================
+    Route::middleware(['role:Pengawas Fungsi,Manajer,Admin,Super Admin'])->group(function () {
+        Route::post('absensi/approve/{id}', [AttendanceRequestController::class, 'approve']);
+        Route::post('absensi/reject/{id}', [AttendanceRequestController::class, 'reject']);
+        Route::get('absensi/history', [AttendanceRequestController::class, 'indexHistory']);
     });
 
-    // ADMIN AREA
-    Route::prefix('admin')->group(function () {
-        Route::get('/debug-auth-check', function (Request $request) {
-            $user = $request->user();
-            if (!$user) {
-                return response()->json(['message' => 'Otentikasi Gagal di Auth Check'], 401);
-            }
-            return response()->json([
-                'message' => 'Autentikasi Berhasil.',
-                'user_id' => $user->id,
-                'email' => $user->email,
-            ]);
+    // =====================================================================
+    // 4. ADMIN AREA (Hanya Admin / Super Admin)
+    // =====================================================================
+    Route::middleware(['role:Admin,Super Admin'])->group(function () {
+        // Master Data
+        Route::apiResource('karyawan', KaryawanController::class);
+        Route::apiResource('schedules', ScheduleController::class);
+        Route::post('schedules/daily-update', [ScheduleController::class, 'updateDailyShift']);
+        Route::post('/schedules/bulk-import', [ScheduleController::class, 'bulkImport']);
+        Route::apiResource('overtimes', OvertimeController::class);
+        Route::apiResource('kunjungan-dinas', KunjunganDinasController::class);
+
+        // Konfigurasi Shift
+        Route::prefix('shifts')->group(function () {
+            Route::get('schedules', [ScheduleShiftController::class, 'index']);
+            Route::post('schedules', [ScheduleShiftController::class, 'storeOrUpdate']);
+            Route::delete('schedules/{id}', [ScheduleShiftController::class, 'destroy']);
         });
 
-        // 📋 Profil Admin
-        Route::get('/profile', [AdminProfileController::class, 'getProfile']);
-        Route::post('/broadcast', [AdminProfileController::class, 'broadcastMessage']);
+        // Absensi Admin & Report
+        Route::prefix('absensi')->group(function () {
+            Route::get('/', [AbsensiController::class, 'index']);
+            Route::get('/fingerprint-logs', [AbsensiController::class, 'getFingerprintLogs']);
+            Route::prefix('reports')->group(function () {
+                Route::get('recap', [AbsensiController::class, 'recapReport']);
+                Route::get('daily-matrix', [AbsensiController::class, 'dailyMatrixReport']);
+                Route::get('export-excel', [AbsensiController::class, 'exportExcel']);
+                Route::get('export-daily-matrix', [AbsensiController::class, 'exportDailyMatrix']);
+            });
+        });
+
+        // Cuti & Izin
+        Route::prefix('leave')->group(function () {
+            Route::get('quotas', [LeaveController::class, 'indexQuotas']);
+            Route::post('quotas', [LeaveController::class, 'storeOrUpdateQuota']);
+            Route::delete('quotas/{nopek}', [LeaveController::class, 'destroyQuota']);
+            Route::get('permits', [LeaveController::class, 'indexPermits']);
+            Route::post('permits', [LeaveController::class, 'storeOrUpdatePermit']);
+            Route::delete('permits/{nopek}', [LeaveController::class, 'destroyPermit']);
+        });
+
+        // Setting & Audit
+        Route::prefix('settings')->group(function () {
+            Route::get('company', [CompanySettingController::class, 'index']);
+            Route::put('company', [CompanySettingController::class, 'update']);
+            Route::get('admins', [AdminController::class, 'index']);
+            Route::get('locations', [LocationController::class, 'index']);
+            Route::resource('admins', AdminController::class)->only(['store', 'update', 'destroy']);
+            Route::resource('locations', LocationController::class)->only(['store', 'update', 'destroy']);
+        });
+
+        Route::prefix('audit-logs')->group(function () {
+            Route::get('/', [AuditLogController::class, 'index']);
+            Route::get('/categories', [AuditLogController::class, 'getCategories']);
+        });
+
+        // Admin Profile
+        Route::prefix('admin')->group(function () {
+            Route::get('/debug-auth-check', function (Request $request) {
+                return response()->json(['message' => 'Autentikasi Berhasil.', 'user' => $request->user()]);
+            });
+            Route::get('/profile', [AdminProfileController::class, 'getProfile']);
+            Route::post('/broadcast', [AdminProfileController::class, 'broadcastMessage']);
+        });
     });
 });

@@ -10,15 +10,13 @@ use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\Log;
 use Carbon\Carbon;
 use Laravel\Sanctum\PersonalAccessToken;
+use Illuminate\Support\Facades\DB; // Tambahkan DB Facade
 
 class LoginController extends Controller
 {
-    /**
-     * 🔐 Menangani login user dan membuat token Sanctum.
-     */
     public function login(Request $request)
     {
-        $validated = $request->validate([
+        $request->validate([
             'email' => 'required|email',
             'password' => 'required',
         ]);
@@ -26,59 +24,52 @@ class LoginController extends Controller
         $credentials = $request->only('email', 'password');
 
         if (!Auth::attempt($credentials)) {
-            Log::warning("❌ Login gagal: Kredensial tidak cocok untuk {$request->email}");
-
             throw ValidationException::withMessages([
                 'email' => ['Kredensial yang Anda berikan tidak cocok.'],
             ]);
         }
 
         $user = Auth::user();
-
-        // FIX: Hapus semua token lama dan buat token baru
         $user->tokens()->delete();
         $token = $user->createToken('auth_token')->plainTextToken;
 
-        try {
-            $user->last_login_at = Carbon::now();
-            $user->save();
-            Log::info("✅ User {$user->email} berhasil login.");
-        } catch (\Throwable $e) {
-            Log::error("⚠️ Gagal menyimpan last_login_at untuk {$user->email}: {$e->getMessage()}");
-        }
+        $user->last_login_at = Carbon::now();
+        $user->save();
+
+        // =====================================================================
+        // DEBUGGING PALING KASAR: Langsung tembak ke tabel karyawan
+        // =====================================================================
+        $dataKaryawan = DB::table('karyawan')->where('nopek', $user->nopek)->first();
 
         return response()->json([
             'status' => 'success',
             'message' => 'Login berhasil.',
-            'token' => $token, // Wajib dikembalikan ke frontend
+            'token' => $token,
             'data' => [
                 'id' => $user->id,
                 'name' => $user->name,
                 'email' => $user->email,
                 'role' => $user->role,
-                'last_login_at' => $user->last_login_at
-                    ? $user->last_login_at->translatedFormat('d F Y, H:i') . ' WIB'
-                    : null,
+                'nopek_dari_user' => $user->nopek,
+                'nopek_dari_karyawan' => $dataKaryawan ? $dataKaryawan->nopek : 'TIDAK KETEMU',
+                'jabatan' => $dataKaryawan ? $dataKaryawan->position : 'TIDAK KETEMU',
+                'fungsi' => $dataKaryawan ? $dataKaryawan->func : 'TIDAK KETEMU',
+                'last_login_at' => $user->last_login_at->translatedFormat('d F Y, H:i') . ' WIB',
             ],
         ], 200);
     }
 
-    /**
-     * 🚪 Logout user dan cabut token Sanctum.
-     */
     public function logout(Request $request)
     {
         $token = $request->user()->currentAccessToken();
-
         if ($token instanceof PersonalAccessToken) {
             $token->delete();
         }
+        return response()->json(['status' => 'success', 'message' => 'Logout berhasil.']);
+    }
 
-        Log::info('User logged out.');
-
-        return response()->json([
-            'status' => 'success',
-            'message' => 'Berhasil logout. Sesi dihapus dari sisi klien.',
-        ]);
+    public function me(Request $request)
+    {
+        return response()->json(['status' => 'success', 'data' => $request->user()]);
     }
 }

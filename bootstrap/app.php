@@ -19,10 +19,10 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
 
         // ✅ Alias middleware kustom
-       $middleware->alias([
-    'log.admin' => \App\Http\Middleware\LogAdminActivity::class,
-    'role' => \App\Http\Middleware\CheckRole::class,
-]);
+        $middleware->alias([
+            'log.admin' => \App\Http\Middleware\LogAdminActivity::class,
+            'role' => \App\Http\Middleware\CheckRole::class, // <-- Ini sudah benar
+        ]);
 
 
         // ✅ CORS aktif untuk web & api
