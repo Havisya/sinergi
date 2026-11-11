@@ -59,7 +59,7 @@ Route::middleware('auth:sanctum')->group(function () {
             'pesan' => 'Anda berhasil masuk ke area Admin!',
             'role_anda' => $request->user()->role
         ]);
-    })->middleware('role:Admin');
+    })->middleware('role:admin');
     // =====================================================================
 
     // =====================================================================
@@ -81,14 +81,14 @@ Route::middleware('auth:sanctum')->group(function () {
     // =====================================================================
     // 2. PEKERJA, PENGAWAS FUNGSI, ADMIN (Pengajuan Cuti/Izin)
     // =====================================================================
-    Route::middleware(['role:Pekerja,Pengawas Fungsi,Admin,Super Admin'])->group(function () {
+    Route::middleware(['role:pekerja,pengawas,admin,super admin'])->group(function () {
         Route::resource('absensi/approval-requests', AttendanceRequestController::class)->except(['show']);
     });
 
     // =====================================================================
     // 3. PENGAWAS FUNGSI, MANAJER, ADMIN (Approval / Validasi)
     // =====================================================================
-    Route::middleware(['role:Pengawas Fungsi,Manajer,Admin,Super Admin'])->group(function () {
+    Route::middleware(['role:pengawas,manager,admin,super admin'])->group(function () {
         Route::post('absensi/approve/{id}', [AttendanceRequestController::class, 'approve']);
         Route::post('absensi/reject/{id}', [AttendanceRequestController::class, 'reject']);
         Route::get('absensi/history', [AttendanceRequestController::class, 'indexHistory']);
@@ -97,7 +97,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // =====================================================================
     // 4. ADMIN AREA (Hanya Admin / Super Admin)
     // =====================================================================
-    Route::middleware(['role:Admin,Super Admin'])->group(function () {
+    Route::middleware(['role:admin,super admin'])->group(function () {
         // Master Data
         Route::apiResource('karyawan', KaryawanController::class);
         Route::apiResource('schedules', ScheduleController::class);

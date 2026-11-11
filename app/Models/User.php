@@ -60,7 +60,7 @@ class User extends Authenticatable
      */
     public function isAdmin(): bool
     {
-        return in_array($this->role, ['Super Admin', 'Admin']);
+        return in_array($this->role, ['super admin', 'admin']);
     }
 
     /**
@@ -68,7 +68,7 @@ class User extends Authenticatable
      */
     public function isManajer(): bool
     {
-        return $this->role === 'Manajer';
+        return $this->role === 'manager';
     }
 
     /**
@@ -76,7 +76,7 @@ class User extends Authenticatable
      */
     public function isPengawasFungsi(): bool
     {
-        return $this->role === 'Pengawas Fungsi';
+        return $this->role === 'pengawas';
     }
 
     /**
@@ -84,6 +84,6 @@ class User extends Authenticatable
      */
     public function isPekerja(): bool
     {
-        return $this->role === 'Pekerja';
+        return $this->role === 'pekerja';
     }
 }

@@ -18,7 +18,7 @@ class AdminController extends Controller
     public function index()
     {
         try {
-            $valid_roles = ['Super Admin', 'HR Admin', 'Lokasi Admin'];
+            $valid_roles = ['super admin', 'hr admin', 'lokasi admin'];
 
             $admins = User::whereIn('role', $valid_roles)
                 ->select('id', 'name', 'email', 'role')
@@ -52,7 +52,7 @@ class AdminController extends Controller
             $request->validate([
                 'name' => 'required|string|max:255',
                 'email' => 'required|string|email|max:255|unique:users',
-                'role' => ['required', Rule::in(['Super Admin', 'HR Admin', 'Lokasi Admin'])],
+                'role' => ['required', Rule::in(['super admin', 'hr admin', 'lokasi admin'])],
                 'password' => 'required|string|min:8',
             ]);
 
@@ -105,7 +105,7 @@ class AdminController extends Controller
                     'required', 'string', 'email', 'max:255',
                     Rule::unique('users')->ignore($admin->id)
                 ],
-                'role' => ['required', Rule::in(['Super Admin', 'HR Admin', 'Lokasi Admin'])],
+                'role' => ['required', Rule::in(['super admin', 'hr admin', 'lokasi admin'])],
                 'password' => 'nullable|string|min:8',
             ]);
 

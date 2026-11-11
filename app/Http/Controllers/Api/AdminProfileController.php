@@ -76,7 +76,7 @@ class AdminProfileController extends Controller
 {
     try {
         // COBA ambil SATU user secara PAKSA, tanpa auth()->user()
-        $admin = User::where('role', 'Super Admin')->first();
+        $admin = User::where('role', 'super admin')->first();
 
         // Cek 1: Pastikan code sampai di sini (jika perlu)
         // dd('Controller Terpanggil, Mencoba ambil user pertama.');
