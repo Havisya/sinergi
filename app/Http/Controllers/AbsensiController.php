@@ -34,6 +34,9 @@ class AbsensiController extends Controller {
     // Batas waktu pencarian entri absensi terbuka (48 jam)
     const MAX_OPEN_ABSENCE_SEARCH_HOURS = 48;
 
+    // Presensi terbuka yang lebih lama dari ini dianggap lupa absen pulang
+    const MAX_OPEN_SHIFT_HOURS = 16;
+
     /**
      * DAFTAR JADWAL KERJA (Untuk keandalan parsing)
      */
@@ -478,13 +481,15 @@ private function getCombinedStatus(array $statuses) {
  * Helper: Mengambil data absensi detail yang sudah diformat dan difilter.
  * Perbaikan: Menangani tapping H-1 untuk shift malam (00:00) agar terhitung Tepat Waktu.
  */
-private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter = false) {
+private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter = false, ?string $onlyNopek = null) {
         try {
             $statusFilter = $request->query('status');
             $startDate = $request->query('start_date') ? Carbon::parse($request->query('start_date')) : Carbon::now()->subDays(30);
             $endDate = $request->query('end_date') ? Carbon::parse($request->query('end_date')) : Carbon::now()->addDays(30);
 
-            $filteredEmployees = $this->getFilteredEmployees($request);
+            $filteredEmployees = $onlyNopek !== null
+                ? Karyawan::where('nopek', $onlyNopek)->get()
+                : $this->getFilteredEmployees($request);
             $filteredNips = $filteredEmployees->pluck('nopek')->toArray();
             $allEmployees = $filteredEmployees->keyBy('nopek');
 
@@ -574,6 +579,7 @@ private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter
                             'time_out' => '-',
                             'schedule' => '-',
                             'status' => $req->type . ' (' . $req->reason . ')',
+                            'type' => $req->type,
                             'source' => 'REQUEST'
                         ];
                         $processedKeys[$req->nopek . '-' . $dateStr] = true;
@@ -591,6 +597,8 @@ private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter
 
         } catch (\Exception $e) {
             Log::error("Error filtering attendance: " . $e->getMessage());
+            // Riwayat pribadi: jangan tampilkan error sebagai "belum ada riwayat".
+            if ($onlyNopek !== null) throw $e;
             return collect([]);
         }
     }/**
@@ -1058,11 +1066,165 @@ $finalRecapData = collect($recapMap)
 
     }
     // ------------------------------------------------------------------
+    // PRESENSI MILIK SENDIRI (Aplikasi mobile)
+    // ------------------------------------------------------------------
+
+    /** NOPEK akun yang login. Presensi pribadi tidak memakai nopek kiriman. */
+    private function ownNopek(Request $request): string
+    {
+        $nopek = $request->user()->nopek;
+        abort_if(!$nopek, 422, 'Akun ini belum memiliki NOPEK. Hubungi administrator.');
+
+        $sentNip = $request->input('nip');
+        abort_if(
+            $sentNip !== null && (string) $sentNip !== $nopek,
+            403,
+            'Anda hanya dapat melakukan presensi untuk diri sendiri.'
+        );
+
+        return $nopek;
+    }
+
+    /** Tanggal jadwal: mulai jam 21:00 dihitung sebagai jadwal besok. */
+    private function scheduleDateOf(Carbon $time): string
+    {
+        return ($time->hour >= 21 ? $time->copy()->addDay() : $time)->toDateString();
+    }
+
+    /** Catatan presensi yang sedang berlaku untuk pegawai pada waktu server ini. */
+    private function currentAttendance(string $nopek, Carbon $now): ?Absensi
+    {
+        $date = Carbon::parse($this->scheduleDateOf($now));
+
+        $absensi = Absensi::where('nip', $nopek)
+            ->where('clock_in_time', '>=', $date->copy()->subDay()->setTime(21, 0))
+            ->where('clock_in_time', '<', $date->copy()->setTime(21, 0))
+            ->orderByDesc('clock_in_time')
+            ->first();
+
+        // Shift yang melewati pergantian tanggal jadwal dan belum absen pulang.
+        return $absensi ?? Absensi::where('nip', $nopek)
+            ->whereNull('clock_out_time')
+            ->where('clock_in_time', '>=', $now->copy()->subHours(self::MAX_OPEN_SHIFT_HOURS))
+            ->where('clock_in_time', '<=', $now)
+            ->orderByDesc('clock_in_time')
+            ->first();
+    }
+
+    /** Endpoint: GET /api/attendance/today */
+    public function today(Request $request)
+    {
+        $nopek = $this->ownNopek($request);
+        $now = Carbon::now();
+        $absensi = $this->currentAttendance($nopek, $now);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Data berhasil diambil',
+            'data' => [
+                'id' => $absensi?->id,
+                'date' => $absensi ? $this->scheduleDateOf($absensi->clock_in_time) : $this->scheduleDateOf($now),
+                'state' => match (true) {
+                    !$absensi => 'belum_masuk',
+                    $absensi->clock_out_time === null => 'sudah_masuk',
+                    default => 'sudah_pulang',
+                },
+                'check_in_at' => $absensi?->clock_in_time?->toIso8601String(),
+                'check_out_at' => $absensi?->clock_out_time?->toIso8601String(),
+                'attendance_status_label' => $absensi ? str_replace(' | ', ', ', $absensi->status) : null,
+            ],
+        ]);
+    }
+
+    /** Endpoint: GET /api/attendance/history?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD */
+    public function myHistory(Request $request)
+    {
+        $request->validate([
+            'start_date' => 'required|date_format:Y-m-d',
+            'end_date' => 'required|date_format:Y-m-d|after_or_equal:start_date',
+        ]);
+
+        $nopek = $this->ownNopek($request);
+        $start = $request->query('start_date');
+        $end = $request->query('end_date');
+        abort_if(
+            Carbon::parse($start)->addYear()->lessThan(Carbon::parse($end)),
+            422,
+            'Rentang riwayat paling lama satu tahun.'
+        );
+
+        // Perhitungan status sama dengan laporan admin.
+        $rows = $this->getFilteredAttendanceData($request, true, $nopek)
+            ->filter(fn ($row) => $row['date'] >= $start && $row['date'] <= $end);
+
+        $records = Absensi::whereIn('id', $rows->where('source', 'ABSENSI')->pluck('id'))
+            ->get()->keyBy('id');
+
+        $days = $rows->map(function ($row) use ($records) {
+            $isRequest = $row['source'] === 'REQUEST';
+            $record = $isRequest ? null : $records->get($row['id']);
+            $statusIn = $row['status_in'] ?? '';
+            $label = $isRequest ? $row['type'] : str_replace(' | ', ', ', $row['status']);
+
+            return [
+                'date' => $row['date'],
+                'check_in_at' => $record?->clock_in_time?->toIso8601String(),
+                'check_out_at' => $record?->clock_out_time?->toIso8601String(),
+                'status' => match (true) {
+                    $isRequest => str_contains($label, 'Cuti') ? 'cuti' : 'izin',
+                    str_starts_with($statusIn, 'Tepat Waktu') => 'tepat_waktu',
+                    str_starts_with($statusIn, 'Terlambat') => 'terlambat',
+                    $statusIn === 'Tidak Hadir' => 'tanpa_keterangan',
+                    default => 'lainnya',
+                },
+                'status_label' => $label,
+            ];
+        })->sortByDesc('date')->values();
+
+        $count = fn (string $status) => $days->where('status', $status)->count();
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Data berhasil diambil',
+            'data' => [
+                'summary' => [
+                    'present' => $count('tepat_waktu') + $count('terlambat'),
+                    'on_time' => $count('tepat_waktu'),
+                    'late' => $count('terlambat'),
+                    'permit' => $count('izin'),
+                    'leave' => $count('cuti'),
+                    // Hari tanpa catatan belum dihitung server.
+                    'absent' => null,
+                ],
+                'days' => $days,
+            ],
+        ]);
+    }
+
+    // ------------------------------------------------------------------
     // ENDPOINTS TRANSAKSIONAL (Clock In/Out, Koreksi)
     // ------------------------------------------------------------------
 
 public function clockIn(Request $request)
     {
+        if (!$request->user()->isAdmin()) {
+            // Pegawai dari token dan jam dari server, bukan dari kiriman HP.
+            $nopek = $this->ownNopek($request);
+            $now = Carbon::now();
+            $current = $this->currentAttendance($nopek, $now);
+            if ($current) {
+                return response()->json(['message' => $current->clock_out_time
+                    ? 'Anda sudah absen masuk dan pulang untuk jadwal hari ini.'
+                    : 'Anda sudah absen masuk.'], 409);
+            }
+
+            $request->merge([
+                'nip' => $nopek,
+                'absent_date' => $now->toDateString(),
+                'absent_time' => $now->format('H:i:s'),
+            ]);
+        }
+
         $request->validate([
             'nip' => 'required|string|exists:karyawan,nopek',
             'absent_date' => 'required|date',
@@ -1086,7 +1248,10 @@ public function clockIn(Request $request)
                 ->where(function($q) use ($scheduleDate) {
                     // Cek berdasarkan status gabungan atau mencocokkan logic scheduleDate
                     $q->whereDate('clock_in_time', $scheduleDate)
-                      ->orWhere(DB::raw('DATE(ADDTIME(clock_in_time, "03:00:00"))'), $scheduleDate);
+                      ->orWhereBetween('clock_in_time', [
+                          Carbon::parse($scheduleDate)->subDay()->setTime(21, 0)->toDateTimeString(),
+                          Carbon::parse($scheduleDate)->setTime(20, 59, 59)->toDateTimeString(),
+                      ]);
                 })->first();
 
             if ($existingAbsensi) {
@@ -1129,15 +1294,34 @@ public function clockIn(Request $request)
 
     public function clockOut(Request $request)
     {
-        $clockTime = Carbon::parse($request->absent_date . ' ' . $request->absent_time);
+        if ($request->user()->isAdmin()) {
+            $request->validate([
+                'nip' => 'required|string|exists:karyawan,nopek',
+                'absent_date' => 'required|date',
+                'absent_time' => 'required|date_format:H:i:s',
+            ]);
+            $clockTime = Carbon::parse($request->absent_date . ' ' . $request->absent_time);
 
-        $absensiEntry = Absensi::where('nip', $request->nip)
-            ->whereNull('clock_out_time')
-            ->orderBy('clock_in_time', 'desc')
-            ->first();
+            $absensiEntry = Absensi::where('nip', $request->nip)
+                ->whereNull('clock_out_time')
+                ->orderBy('clock_in_time', 'desc')
+                ->first();
 
-        if (!$absensiEntry) {
-            return response()->json(['message' => 'Tidak ada data masuk yang aktif.'], 404);
+            if (!$absensiEntry) {
+                return response()->json(['message' => 'Tidak ada data masuk yang aktif.'], 404);
+            }
+        } else {
+            // Pegawai dari token dan jam dari server, bukan dari kiriman HP.
+            $request->merge(['nip' => $this->ownNopek($request)]);
+            $clockTime = Carbon::now();
+            $absensiEntry = $this->currentAttendance($request->nip, $clockTime);
+
+            if (!$absensiEntry) {
+                return response()->json(['message' => 'Lakukan absen masuk terlebih dahulu.'], 409);
+            }
+            if ($absensiEntry->clock_out_time) {
+                return response()->json(['message' => 'Anda sudah absen pulang hari ini.'], 409);
+            }
         }
 
         $scheduleDate = Carbon::parse($absensiEntry->clock_in_time)->hour >= 21

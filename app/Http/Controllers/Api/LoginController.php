@@ -50,6 +50,8 @@ class LoginController extends Controller
                 'name' => $user->name,
                 'email' => $user->email,
                 'role' => $user->role,
+                'nopek' => $user->nopek,
+                'position' => $dataKaryawan?->position,
                 'nopek_dari_user' => $user->nopek,
                 'nopek_dari_karyawan' => $dataKaryawan ? $dataKaryawan->nopek : 'TIDAK KETEMU',
                 'jabatan' => $dataKaryawan ? $dataKaryawan->position : 'TIDAK KETEMU',
@@ -70,6 +72,14 @@ class LoginController extends Controller
 
     public function me(Request $request)
     {
-        return response()->json(['status' => 'success', 'data' => $request->user()]);
+        $user = $request->user();
+
+        return response()->json([
+            'status' => 'success',
+            'data' => [
+                ...$user->withoutRelations()->toArray(),
+                'position' => $user->karyawan?->position,
+            ],
+        ]);
     }
 }

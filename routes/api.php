@@ -69,7 +69,11 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/me', [LoginController::class, 'me']);
     Route::post('clockin', [AbsensiController::class, 'clockIn']);
     Route::post('clockout', [AbsensiController::class, 'clockOut']);
-    Route::post('absensi/koreksi', [AbsensiController::class, 'ajukanKoreksi']);
+    Route::get('attendance/today', [AbsensiController::class, 'today']);
+    Route::get('attendance/history', [AbsensiController::class, 'myHistory']);
+    // Koreksi langsung mengubah jam absen, jadi hanya untuk akun admin.
+    Route::post('absensi/koreksi', [AbsensiController::class, 'ajukanKoreksi'])
+        ->middleware('role:admin,super admin,hr admin,lokasi admin');
     Route::get('absensi/roster-statuses', [AbsensiController::class, 'getRosterStatuses']);
     Route::post('/support/submit-ticket', [SupportController::class, 'submitTicket']);
     Route::get('/dashboard/stats', [DashboardController::class, 'getDashboardStats']);

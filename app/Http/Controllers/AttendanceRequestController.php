@@ -44,14 +44,48 @@ class AttendanceRequestController extends Controller
         }
     }
 
+    /**
+     * Admin boleh mengelola pengajuan siapa pun. Role lain hanya miliknya
+     * sendiri, jadi nopek diambil dari akun yang login.
+     */
+    private function useOwnNopek(Request $request): void
+    {
+        $user = $request->user();
+        if ($user->isAdmin()) return;
+
+        abort_if(!$user->nopek, 422, 'Akun ini belum memiliki NOPEK. Hubungi administrator.');
+        abort_if(
+            $request->filled('nopek') && (string) $request->input('nopek') !== $user->nopek,
+            403,
+            'Anda hanya dapat membuat pengajuan untuk diri sendiri.'
+        );
+
+        $request->merge(['nopek' => $user->nopek]);
+    }
+
+    private function authorizeOwner(Request $request, AttendanceRequest $attendanceRequest): void
+    {
+        $user = $request->user();
+
+        abort_unless(
+            $user->isAdmin() || ($user->nopek && $attendanceRequest->nopek === $user->nopek),
+            403,
+            'Anda hanya dapat mengubah pengajuan milik sendiri.'
+        );
+    }
+
     // =================================================================
     // LOGIKA CRUD & INDEX
     // =================================================================
 
-    public function index()
+    public function index(Request $request)
     {
+        $user = $request->user();
+
         try {
+            // Pekerja hanya melihat pengajuannya sendiri.
             $requests = AttendanceRequest::where('status', 'Pending')
+                                         ->when($user->isPekerja(), fn ($q) => $q->where('nopek', $user->nopek))
                                          ->orderBy('date_from', 'asc')
                                          ->get();
 
@@ -113,6 +147,8 @@ class AttendanceRequestController extends Controller
      */
     public function store(Request $request)
     {
+        $this->useOwnNopek($request);
+
         try {
             $validatedData = $request->validate([
                 'nopek' => 'required|string|max:255',
@@ -162,10 +198,13 @@ class AttendanceRequestController extends Controller
     public function update(Request $request, $id)
     {
         $attendanceRequest = AttendanceRequest::findOrFail($id);
+        $this->authorizeOwner($request, $attendanceRequest);
 
         if ($attendanceRequest->status !== 'Pending') {
             return response()->json(['message' => 'Pengajuan yang sudah diproses tidak dapat diubah.'], 403);
         }
+
+        $this->useOwnNopek($request);
 
         try {
             $validatedData = $request->validate([
@@ -211,9 +250,15 @@ class AttendanceRequestController extends Controller
     /**
      * Menghapus pengajuan.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
         $attendanceRequest = AttendanceRequest::findOrFail($id);
+        $this->authorizeOwner($request, $attendanceRequest);
+
+        // Menghapus pengajuan yang sudah diproses akan menghilangkan catatan kuota.
+        if ($attendanceRequest->status !== 'Pending' && !$request->user()->isAdmin()) {
+            return response()->json(['message' => 'Pengajuan yang sudah diproses tidak dapat dihapus.'], 403);
+        }
 
         if ($attendanceRequest->status === 'Approved' && $attendanceRequest->quota_deducted) {
              Log::warning("Pengajuan disetujui dihapus. Kuota perlu dikembalikan secara manual.");
@@ -247,6 +292,11 @@ class AttendanceRequestController extends Controller
     private function processRequest(Request $request, $id, $status)
     {
         $attendanceRequest = AttendanceRequest::findOrFail($id);
+
+        $reviewerNopek = $request->user()->nopek;
+        if ($reviewerNopek && $attendanceRequest->nopek === $reviewerNopek) {
+            return response()->json(['message' => 'Anda tidak dapat memproses pengajuan sendiri.'], 403);
+        }
 
         if ($attendanceRequest->status !== 'Pending') {
             return response()->json(['message' => "Permintaan sudah berstatus '{$attendanceRequest->status}'."], 409);

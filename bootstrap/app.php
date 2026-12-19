@@ -5,7 +5,12 @@ use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Middleware\HandleCors;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use App\Http\Middleware\CheckRole;
 use App\Http\Middleware\LogAdminActivity; // ✅ Tambahkan ini
 
@@ -58,7 +63,29 @@ return Application::configure(basePath: dirname(__DIR__))
             ]);
         });
 
+        // API selalu menjawab JSON, walaupun header Accept tidak dikirim.
+        $exceptions->shouldRenderJsonWhen(
+            fn (Request $request, \Throwable $e) => $request->is('api/*') || $request->expectsJson()
+        );
+
         $exceptions->render(function (\Throwable $e, Request $request) {
+            // Data tidak ditemukan: jangan bocorkan nama model di pesan error.
+            if ($e instanceof NotFoundHttpException
+                && $e->getPrevious() instanceof ModelNotFoundException
+                && $request->is('api/*')) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Data tidak ditemukan.',
+                ], 404);
+            }
+
+            // Biarkan Laravel mengirim status aslinya (422, 403, 404, 429, ...).
+            if ($e instanceof ValidationException
+                || $e instanceof HttpExceptionInterface
+                || $e instanceof HttpResponseException) {
+                return null;
+            }
+
             if ($request->is('api/*')) {
                 return response()->json([
                     'status' => 'error',

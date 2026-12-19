@@ -1,0 +1,413 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Absensi;
+use App\Models\AttendanceRequest;
+use App\Models\Karyawan;
+use App\Models\User;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Laravel\Sanctum\Sanctum;
+use Tests\TestCase;
+
+/**
+ * API yang dipakai aplikasi E-Presensi.
+ *
+ * Tabel dibuat langsung di sini (SQLite di memori) karena migrasi untuk tabel
+ * karyawan, absensi, dan attendance_requests tidak ada di repository.
+ */
+class MobileApiTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // Jangan pernah membuat tabel di database sungguhan.
+        $this->assertSame(':memory:', config('database.connections.' . config('database.default') . '.database'));
+
+        $this->createTables();
+        $this->travelTo('2026-12-16 07:20:00'); // Rabu
+
+        foreach (['100' => 'Andi', '200' => 'Budi', '300' => 'Citra'] as $nopek => $name) {
+            Karyawan::create([
+                'nopek' => (string) $nopek, 'name' => $name, 'position' => 'Operator',
+                'work_system' => 'Non-Shift', 'status' => 'Aktif',
+            ]);
+        }
+    }
+
+    // --- Error handler ---
+
+    public function test_errors_keep_their_own_status_code(): void
+    {
+        $this->user('pekerja', '100');
+
+        $this->postJson('/api/login', [])->assertStatus(422)->assertJsonValidationErrors('email');
+        $this->postJson('/api/login', ['email' => 'andi@contoh.com', 'password' => 'salah'])->assertStatus(422);
+        $this->post('/api/login', [])->assertStatus(422); // tanpa header Accept
+        $this->getJson('/api/me')->assertStatus(401);
+    }
+
+    public function test_missing_data_is_404_without_technical_detail(): void
+    {
+        $this->actAs('manager', '300');
+
+        $this->postJson('/api/absensi/approve/999')
+            ->assertStatus(404)
+            ->assertExactJson(['status' => 'error', 'message' => 'Data tidak ditemukan.']);
+    }
+
+    public function test_unexpected_errors_are_still_500(): void
+    {
+        $this->actAs('pekerja', '100');
+        Schema::drop('absensi');
+
+        $this->getJson('/api/attendance/today')
+            ->assertStatus(500)->assertJsonPath('message', 'Terjadi kesalahan server.');
+        $this->getJson('/api/attendance/history?start_date=2026-12-01&end_date=2026-12-31')->assertStatus(500);
+    }
+
+    // --- Login dan profil ---
+
+    public function test_login_and_me_return_nopek_and_position(): void
+    {
+        $this->user('pekerja', '100');
+
+        $token = $this->postJson('/api/login', ['email' => 'andi@contoh.com', 'password' => 'rahasia123'])
+            ->assertOk()
+            ->assertJsonPath('data.nopek', '100')
+            ->assertJsonPath('data.position', 'Operator')
+            ->json('token');
+
+        $this->withToken($token)->getJson('/api/me')
+            ->assertOk()
+            ->assertJsonPath('data.nopek', '100')
+            ->assertJsonPath('data.position', 'Operator')
+            ->assertJsonMissingPath('data.password')
+            ->assertJsonMissingPath('data.karyawan');
+    }
+
+    public function test_account_without_nopek_can_log_in_but_not_clock_in(): void
+    {
+        $this->user('pengawas', null);
+        $this->postJson('/api/login', ['email' => 'andi@contoh.com', 'password' => 'rahasia123'])
+            ->assertOk()->assertJsonPath('data.nopek', null)->assertJsonPath('data.position', null);
+
+        $this->getJson('/api/attendance/today')->assertStatus(422);
+        $this->postJson('/api/clockin', ['nip' => '100'])->assertStatus(422);
+        $this->assertSame(0, Absensi::count());
+    }
+
+    // --- Presensi ---
+
+    public function test_attendance_follows_a_normal_day(): void
+    {
+        $this->actAs('pekerja', '100');
+        $this->assertState('belum_masuk');
+        $this->postJson('/api/clockout')->assertStatus(409);
+
+        // Jam dari HP diabaikan.
+        $this->postJson('/api/clockin', [
+            'nip' => '100', 'absent_date' => '2020-01-01', 'absent_time' => '01:00:00', 'device_id' => 'E-Presensi Mobile',
+        ])->assertStatus(201);
+        $this->assertSame('2026-12-16 07:20:00', Absensi::sole()->clock_in_time->toDateTimeString());
+        $this->assertSame('Tepat Waktu | Belum Keluar', Absensi::sole()->status);
+        $this->assertState('sudah_masuk')
+            ->assertJsonPath('data.check_in_at', '2026-12-16T07:20:00+07:00')
+            ->assertJsonPath('data.check_out_at', null);
+
+        // Absen masuk kedua tidak berubah menjadi absen pulang.
+        $this->postJson('/api/clockin')->assertStatus(409);
+        $this->assertNull(Absensi::sole()->clock_out_time);
+
+        $this->travelTo('2026-12-16 16:05:00');
+        $this->postJson('/api/clockout', ['nip' => '100', 'absent_date' => '2020-01-01', 'absent_time' => '01:00:00'])
+            ->assertOk();
+        $this->assertSame('2026-12-16 16:05:00', Absensi::sole()->clock_out_time->toDateTimeString());
+        $this->assertState('sudah_pulang');
+        $this->postJson('/api/clockout')->assertStatus(409);
+        $this->postJson('/api/clockin')->assertStatus(409);
+
+        $this->travelTo('2026-12-17 07:00:00');
+        $this->assertState('belum_masuk');
+    }
+
+    public function test_nobody_can_clock_in_or_out_for_someone_else(): void
+    {
+        $this->record('200', '2026-12-16 07:00:00');
+        foreach (['pekerja', 'pengawas', 'manager'] as $role) {
+            $this->actAs($role, '100');
+            $body = ['nip' => '200', 'absent_date' => '2026-12-16', 'absent_time' => '07:20:00'];
+            $this->postJson('/api/clockin', $body)->assertStatus(403);
+            $this->postJson('/api/clockout', $body)->assertStatus(403);
+        }
+        $this->assertNull(Absensi::sole()->clock_out_time);
+    }
+
+    public function test_night_shift_stays_one_record_across_midnight(): void
+    {
+        $this->actAs('pekerja', '100');
+        $this->travelTo('2026-12-16 22:50:00');
+        $this->postJson('/api/clockin')->assertStatus(201);
+        $this->assertState('sudah_masuk')->assertJsonPath('data.date', '2026-12-17');
+
+        $this->travelTo('2026-12-17 07:10:00');
+        $this->assertState('sudah_masuk');
+        $this->postJson('/api/clockout')->assertOk();
+        $this->assertState('sudah_pulang');
+    }
+
+    public function test_evening_shift_can_clock_out_after_midnight(): void
+    {
+        $this->record('100', '2026-12-15 15:55:00');
+        $this->actAs('pekerja', '100');
+
+        foreach (['2026-12-15 22:00:00', '2026-12-16 00:10:00'] as $time) {
+            $this->travelTo($time);
+            $this->assertState('sudah_masuk')->assertJsonPath('data.date', '2026-12-15');
+        }
+        $this->postJson('/api/clockout')->assertOk();
+    }
+
+    public function test_forgotten_clock_out_does_not_block_the_next_day(): void
+    {
+        $old = $this->record('100', '2026-12-14 07:20:00');
+        $this->actAs('pekerja', '100');
+
+        $this->assertState('belum_masuk');
+        $this->postJson('/api/clockout')->assertStatus(409);
+        $this->postJson('/api/clockin')->assertStatus(201);
+        $this->assertNull($old->fresh()->clock_out_time);
+    }
+
+    public function test_admin_can_still_record_attendance_for_an_employee(): void
+    {
+        $this->actAs('admin', null);
+        $body = ['nip' => '200', 'absent_date' => '2026-12-15', 'absent_time' => '07:25:00'];
+
+        $this->postJson('/api/clockin', $body)->assertStatus(201);
+        $this->postJson('/api/clockin', ['absent_time' => '16:01:00'] + $body)->assertOk();
+        $this->assertSame('2026-12-15 16:01:00', Absensi::sole()->clock_out_time->toDateTimeString());
+    }
+
+    public function test_only_admins_can_correct_attendance(): void
+    {
+        $record = $this->record('200', '2026-12-15 09:00:00');
+        $body = ['nip' => '200', 'date' => '2026-12-16', 'time' => '07:00', 'alasan' => 'Lupa', 'correction_type' => 'IN'];
+
+        foreach (['pekerja', 'pengawas', 'manager'] as $role) {
+            $this->actAs($role, '100');
+            $this->postJson('/api/absensi/koreksi', $body)->assertStatus(403);
+        }
+        $this->assertSame('2026-12-15 09:00:00', $record->fresh()->clock_in_time->toDateTimeString());
+
+        // Lolos pemeriksaan role, berhenti di validasi.
+        foreach (['admin', 'super admin', 'hr admin', 'lokasi admin'] as $role) {
+            $this->actAs($role, null);
+            $this->postJson('/api/absensi/koreksi', [])->assertStatus(422);
+        }
+    }
+
+    // --- Riwayat ---
+
+    public function test_history_contains_only_own_days_in_the_range(): void
+    {
+        $this->record('100', '2026-12-14 07:20:00', '2026-12-14 16:05:00');
+        $this->record('100', '2026-12-15 07:50:00', '2026-12-15 16:05:00');
+        $this->record('100', '2026-11-30 07:20:00', '2026-11-30 16:05:00');
+        $this->record('200', '2026-12-14 07:20:00');
+        $this->leave('100', 'Izin Sakit', '2026-12-10', 'Approved');
+        $this->leave('100', 'Cuti Tahunan', '2026-12-11', 'Approved');
+        $this->leave('100', 'Cuti Tahunan', '2026-12-18', 'Pending');
+        $this->actAs('pekerja', '100');
+
+        $response = $this->getJson('/api/attendance/history?start_date=2026-12-01&end_date=2026-12-31')
+            ->assertOk()
+            ->assertJsonPath('data.summary', [
+                'present' => 2, 'on_time' => 1, 'late' => 1, 'permit' => 1, 'leave' => 1, 'absent' => null,
+            ])
+            ->assertJsonPath('data.days.0.status', 'terlambat')
+            ->assertJsonPath('data.days.0.check_in_at', '2026-12-15T07:50:00+07:00')
+            ->assertJsonPath('data.days.3.status_label', 'Izin Sakit');
+
+        $this->assertSame(
+            ['2026-12-15', '2026-12-14', '2026-12-11', '2026-12-10'],
+            array_column($response->json('data.days'), 'date')
+        );
+    }
+
+    public function test_history_range_is_checked(): void
+    {
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/attendance/history')->assertStatus(422);
+        $this->getJson('/api/attendance/history?start_date=2026-12-02&end_date=2026-12-01')->assertStatus(422);
+        $this->getJson('/api/attendance/history?start_date=2020-01-01&end_date=2026-12-01')->assertStatus(422);
+        $this->getJson('/api/attendance/history?start_date=2026-01-01&end_date=2026-12-31')->assertOk();
+    }
+
+    // --- Pengajuan ---
+
+    public function test_worker_only_sees_own_requests(): void
+    {
+        $own = $this->leave('100', 'Izin Sakit', '2026-12-20');
+        $this->leave('200', 'Izin Sakit', '2026-12-20');
+
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/absensi/approval-requests')
+            ->assertOk()->assertJsonCount(1)->assertJsonPath('0.id', $own->id);
+
+        $this->actAs('admin', null);
+        $this->getJson('/api/absensi/approval-requests')->assertJsonCount(2);
+    }
+
+    public function test_worker_can_only_submit_for_themselves(): void
+    {
+        $this->actAs('pekerja', '100');
+        $body = ['type' => 'Cuti Tahunan', 'date_from' => '2026-12-21', 'date_to' => '2026-12-22', 'reason' => 'Keluarga'];
+
+        $this->postJson('/api/absensi/approval-requests', ['nopek' => '200'] + $body)->assertStatus(403);
+        $this->postJson('/api/absensi/approval-requests', ['nopek' => '100'] + $body)->assertStatus(201);
+        $this->postJson('/api/absensi/approval-requests', $body)->assertStatus(201);
+        $this->assertSame(['100', '100'], AttendanceRequest::pluck('nopek')->all());
+
+        $this->actAs('admin', null);
+        $this->postJson('/api/absensi/approval-requests', ['nopek' => '200'] + $body)->assertStatus(201);
+    }
+
+    public function test_others_requests_cannot_be_changed_or_deleted(): void
+    {
+        $other = $this->leave('200', 'Izin Sakit', '2026-12-20');
+        $own = $this->leave('100', 'Izin Sakit', '2026-12-20');
+        $decided = $this->leave('100', 'Izin Sakit', '2026-12-10', 'Approved');
+        $url = '/api/absensi/approval-requests/';
+        $body = ['type' => 'Izin Khusus', 'date_from' => '2026-12-21', 'date_to' => '2026-12-21', 'reason' => 'Ubah'];
+
+        foreach (['pekerja', 'pengawas'] as $role) {
+            $this->actAs($role, '100');
+            $this->putJson($url . $other->id, $body)->assertStatus(403);
+            $this->deleteJson($url . $other->id)->assertStatus(403);
+        }
+        $this->putJson($url . $own->id, ['nopek' => '200'] + $body)->assertStatus(403);
+        $this->putJson($url . $own->id, $body)->assertOk();
+        $this->deleteJson($url . $decided->id)->assertStatus(403);
+        $this->deleteJson($url . $own->id)->assertStatus(204);
+        $this->assertSame('Izin Sakit', $other->fresh()->type);
+
+        $this->actAs('admin', null);
+        $this->deleteJson($url . $other->id)->assertStatus(204);
+    }
+
+    public function test_nobody_decides_their_own_request(): void
+    {
+        $own = $this->leave('300', 'Cuti Tahunan', '2026-12-21');
+        $other = $this->leave('200', 'Cuti Tahunan', '2026-12-21');
+
+        foreach (['pengawas', 'manager'] as $role) {
+            $this->actAs($role, '300');
+            $this->postJson("/api/absensi/approve/{$own->id}")->assertStatus(403);
+            $this->postJson("/api/absensi/reject/{$own->id}")->assertStatus(403);
+        }
+        $this->assertSame('Pending', $own->fresh()->status);
+
+        $this->postJson("/api/absensi/approve/{$other->id}")->assertOk();
+        $this->assertSame('Approved', $other->fresh()->status);
+        $this->assertDatabaseHas('leave_quotas', ['nopek' => '200', 'leave_taken' => 1]);
+    }
+
+    // --- Pembantu ---
+
+    private function user(string $role, ?string $nopek): User
+    {
+        static $number = 0;
+        $email = User::count() === 0 ? 'andi@contoh.com' : 'user' . ++$number . '@contoh.com';
+
+        return User::create([
+            'name' => 'Andi', 'email' => $email, 'password' => 'rahasia123', 'role' => $role, 'nopek' => $nopek,
+        ]);
+    }
+
+    private function actAs(string $role, ?string $nopek): void
+    {
+        Sanctum::actingAs($this->user($role, $nopek));
+    }
+
+    private function assertState(string $state)
+    {
+        return $this->getJson('/api/attendance/today')->assertOk()->assertJsonPath('data.state', $state);
+    }
+
+    private function record(string $nopek, string $in, ?string $out = null): Absensi
+    {
+        return Absensi::create(['nip' => $nopek, 'clock_in_time' => $in, 'clock_out_time' => $out, 'status' => 'Tepat Waktu']);
+    }
+
+    private function leave(string $nopek, string $type, string $date, string $status = 'Pending'): AttendanceRequest
+    {
+        return AttendanceRequest::create([
+            'nopek' => $nopek, 'employee_name' => 'X', 'type' => $type, 'reason' => 'Rahasia',
+            'date_from' => $date, 'date_to' => $date, 'status' => $status,
+        ]);
+    }
+
+    private function createTables(): void
+    {
+        Schema::create('users', function (Blueprint $table) {
+            $table->id();
+            $table->string('nopek')->nullable();
+            $table->string('name');
+            $table->string('email')->unique();
+            $table->string('role')->nullable();
+            $table->timestamp('email_verified_at')->nullable();
+            $table->string('password');
+            $table->rememberToken();
+            $table->timestamp('last_login_at')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('karyawan', function (Blueprint $table) {
+            $table->id();
+            $table->string('nopek')->unique();
+            $table->string('name');
+            $table->string('position');
+            foreach (['category', 'func', 'work_system', 'schedule', 'status'] as $column) {
+                $table->string($column)->nullable();
+            }
+            $table->timestamps();
+        });
+        Schema::create('absensi', function (Blueprint $table) {
+            $table->id();
+            $table->string('nip')->index();
+            $table->dateTime('clock_in_time');
+            $table->dateTime('clock_out_time')->nullable();
+            $table->string('status')->default('Hadir');
+            $table->string('device_id')->nullable();
+            $table->string('alasan_koreksi')->nullable();
+            $table->string('status_koreksi')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('attendance_requests', function (Blueprint $table) {
+            $table->id();
+            $table->string('nopek');
+            $table->string('employee_name');
+            $table->date('date_from');
+            $table->date('date_to');
+            $table->string('type');
+            $table->string('reason');
+            $table->text('details')->nullable();
+            $table->string('status')->default('Pending');
+            $table->boolean('quota_deducted')->default(false);
+            $table->text('reviewer_notes')->nullable();
+            $table->timestamps();
+        });
+
+        foreach ([
+            '2025_10_13_030914_create_schedules_table',
+            '2025_10_15_012321_create_overtimes_table',
+            '2025_10_20_024425_create_leave_quotas_table',
+            '2025_10_23_041939_create_personal_access_tokens_table',
+            '2025_10_23_085819_create_activity_logs_table',
+        ] as $migration) {
+            (require database_path("migrations/{$migration}.php"))->up();
+        }
+    }
+}
