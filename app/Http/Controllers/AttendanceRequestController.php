@@ -11,6 +11,8 @@ use Illuminate\Validation\ValidationException;
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use App\Traits\LogsActivity;
 
 
@@ -102,6 +104,8 @@ class AttendanceRequestController extends Controller
                     'reason' => $item->reason,
                     'details' => $item->details,
                     'status' => $item->status,
+                    'reviewer_notes' => $item->reviewer_notes,
+                    'attachment_name' => $item->attachment_name,
                 ];
             });
 
@@ -131,6 +135,8 @@ class AttendanceRequestController extends Controller
                     'reason' => $item->reason,
                     'details' => $item->details,
                     'status' => $item->status,
+                    'reviewer_notes' => $item->reviewer_notes,
+                    'attachment_name' => $item->attachment_name,
                 ];
             });
 
@@ -158,6 +164,11 @@ class AttendanceRequestController extends Controller
                 'type' => 'required|in:Izin Cuti,Izin Sakit,Izin Khusus,Cuti Tahunan',
                 'reason' => 'required|string|max:255',
                 'details' => 'nullable|string',
+                'attachment' => 'nullable|file|mimes:pdf,jpg,jpeg,png|max:5120',
+            ], [
+                'attachment.mimes' => 'Lampiran harus berupa PDF, JPG, atau PNG.',
+                'attachment.max' => 'Ukuran lampiran paling besar 5 MB.',
+                'attachment.uploaded' => 'Lampiran gagal dikirim. Ukurannya mungkin terlalu besar.',
             ]);
 
             $employee = Karyawan::where('nopek', $validatedData['nopek'])->first();
@@ -165,7 +176,13 @@ class AttendanceRequestController extends Controller
                 return response()->json(['message' => 'Nopek tidak valid atau karyawan tidak ditemukan.'], 404);
             }
 
+            $file = $request->file('attachment');
+            $attachmentPath = $file?->store('lampiran/' . Carbon::now()->format('Y/m'), 'local');
+            if ($file && !$attachmentPath) throw new \RuntimeException('Lampiran gagal disimpan.');
+
             $request = AttendanceRequest::create([
+                'attachment_path' => $attachmentPath,
+                'attachment_name' => $file ? Str::limit($file->getClientOriginalName(), 200, '') : null,
                 'nopek' => $validatedData['nopek'],
                 'employee_name' => $employee->name,
                 'date_from' => $validatedData['date_from'],
@@ -189,7 +206,11 @@ class AttendanceRequestController extends Controller
 
         } catch (ValidationException $e) {
             Log::warning("Validation failed on store: " . $e->getMessage());
-            return response()->json(['errors' => $e->errors(), 'message' => 'Tipe pengajuan tidak valid atau data kurang lengkap.'], 422);
+            $errors = $e->errors();
+            return response()->json([
+                'errors' => $errors,
+                'message' => $errors['attachment'][0] ?? 'Tipe pengajuan tidak valid atau data kurang lengkap.',
+            ], 422);
         }
     }
 
@@ -280,11 +301,110 @@ class AttendanceRequestController extends Controller
         $details = "Menghapus pengajuan {$attendanceRequest->type} dari {$attendanceRequest->employee_name} (ID: {$id}).";
 
         $attendanceRequest->delete();
+        if ($path = $attendanceRequest->attachment_path) {
+            DB::afterCommit(fn () => Storage::disk('local')->delete($path));
+        }
 
         // --- LOG AKTIVITAS ---
         $this->logActivity('DELETE', $details, 'Presensi'); // $details sekarang terdefinisi
 
         return response()->json(null, 204);
+    }
+
+    // =================================================================
+    // PENGAJUAN SAYA (Aplikasi mobile)
+    // =================================================================
+
+    private const STATUS_LABELS = [
+        'Pending' => ['menunggu', 'Menunggu persetujuan'],
+        'Approved' => ['disetujui', 'Disetujui'],
+        'Rejected' => ['ditolak', 'Ditolak'],
+    ];
+
+    /** Endpoint: GET /api/leave-requests?status=menunggu&page=1&per_page=20 */
+    public function mine(Request $request)
+    {
+        $request->validate([
+            'status' => 'nullable|in:menunggu,disetujui,ditolak',
+            'per_page' => 'nullable|integer|between:1,100',
+        ]);
+        $nopek = $request->user()->nopek;
+        abort_if(!$nopek, 422, 'Akun ini belum memiliki NOPEK. Hubungi administrator.');
+
+        $statuses = array_combine(array_column(self::STATUS_LABELS, 0), array_keys(self::STATUS_LABELS));
+        $page = AttendanceRequest::with('reviewer:id,name')
+            ->where('nopek', $nopek)
+            ->when($request->query('status'), fn ($q, $status) => $q->where('status', $statuses[$status]))
+            ->orderByDesc('id')
+            ->paginate((int) $request->query('per_page', 20));
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Data berhasil diambil',
+            'data' => array_map(fn ($item) => $this->mineData($item), $page->items()),
+            'meta' => [
+                'current_page' => $page->currentPage(),
+                'per_page' => $page->perPage(),
+                'total' => $page->total(),
+                'last_page' => $page->lastPage(),
+            ],
+        ]);
+    }
+
+    /** Endpoint: GET /api/leave-requests/{id}. Pengajuan orang lain dijawab 404. */
+    public function showMine(Request $request, $id)
+    {
+        $nopek = $request->user()->nopek;
+        abort_if(!$nopek, 404, 'Data tidak ditemukan.');
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Data berhasil diambil',
+            'data' => $this->mineData(AttendanceRequest::where('nopek', $nopek)->findOrFail($id)),
+        ]);
+    }
+
+    /** Endpoint: GET /api/leave-requests/{id}/attachment. Pemilik, penyetuju, dan admin. */
+    public function attachment(Request $request, $id)
+    {
+        $user = $request->user();
+        $item = AttendanceRequest::findOrFail($id);
+        $allowed = $user->isAdmin() || $user->isManajer() || $user->isPengawasFungsi()
+            || ($user->nopek && $item->nopek === $user->nopek);
+        $disk = Storage::disk('local');
+        abort_unless(
+            $allowed && $item->attachment_path && $disk->exists($item->attachment_path),
+            404,
+            'Lampiran tidak ditemukan.'
+        );
+
+        return $disk->download($item->attachment_path, $item->attachment_name, ['Cache-Control' => 'private, no-store']);
+    }
+
+    private function mineData(AttendanceRequest $item): array
+    {
+        [$status, $statusLabel] = self::STATUS_LABELS[$item->status];
+        $from = $item->date_from->format('Y-m-d');
+        $to = $item->date_to->format('Y-m-d');
+
+        return [
+            'id' => $item->id,
+            'type' => str_contains($item->type, 'Cuti') ? 'cuti' : 'izin',
+            'type_label' => $item->type,
+            'start_date' => $from,
+            'end_date' => $to,
+            // Hari kerja, sama dengan jumlah kuota yang dipotong.
+            'duration_days' => $this->getWorkingDays($from, $to),
+            'reason' => $item->reason,
+            'attachment_url' => $item->attachment_path ? url("/api/leave-requests/{$item->id}/attachment") : null,
+            'attachment_name' => $item->attachment_name,
+            'status' => $status,
+            'status_label' => $statusLabel,
+            'reviewer_name' => $item->reviewer?->name,
+            'review_note' => $item->reviewer_notes,
+            'created_at' => $item->created_at?->toIso8601String(),
+            'reviewed_at' => $item->reviewed_at?->toIso8601String(),
+        ];
     }
 
     // =================================================================
@@ -338,6 +458,8 @@ class AttendanceRequestController extends Controller
         $attendanceRequest->update([
             'status' => $status,
             'reviewer_notes' => $request->input('reviewer_notes'),
+            'reviewer_id' => $request->user()->id,
+            'reviewed_at' => Carbon::now(),
         ]);
 
         if ($status === 'Approved') {

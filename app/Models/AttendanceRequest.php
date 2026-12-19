@@ -23,12 +23,24 @@ class AttendanceRequest extends Model
         'details',
         'status',
         'reviewer_notes',
+        'reviewer_id',
+        'reviewed_at',
+        'attachment_path',
+        'attachment_name',
         'quota_deducted'
     ];
 
+    protected $hidden = ['attachment_path'];
+
     protected $casts = [
+        'reviewed_at' => 'datetime',
         'date_from' => 'date',
         'date_to' => 'date',
         'quota_deducted' => 'boolean',
     ];
+
+    public function reviewer()
+    {
+        return $this->belongsTo(User::class, 'reviewer_id');
+    }
 }

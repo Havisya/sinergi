@@ -4,6 +4,7 @@ use App\Models\Absensi;
 use App\Models\Karyawan;
 use App\Models\Schedule;
 use App\Models\Overtime;
+use App\Models\AttendanceEvidence;
 use App\Models\AttendanceRequest;
 use Illuminate\Http\Request;
 use Carbon\Carbon;
@@ -12,6 +13,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Collection;
 use App\Traits\LogsActivity;
 
@@ -1148,25 +1150,129 @@ $finalRecapData = collect($recapMap)
     public function today(Request $request)
     {
         $nopek = $this->ownNopek($request);
-        $now = Carbon::now();
-        $absensi = $this->currentAttendance($nopek, $now);
 
         return response()->json([
             'status' => 'success',
             'message' => 'Data berhasil diambil',
-            'data' => [
-                'id' => $absensi?->id,
-                'date' => $absensi ? $this->scheduleDateOf($absensi->clock_in_time) : $this->scheduleDateOf($now),
-                'state' => match (true) {
-                    !$absensi => 'belum_masuk',
-                    $absensi->clock_out_time === null => 'sudah_masuk',
-                    default => 'sudah_pulang',
-                },
-                'check_in_at' => $absensi?->clock_in_time?->toIso8601String(),
-                'check_out_at' => $absensi?->clock_out_time?->toIso8601String(),
-                'attendance_status_label' => $absensi ? str_replace(' | ', ', ', $absensi->status) : null,
-            ],
+            'data' => $this->todayData($nopek),
         ]);
+    }
+
+    private function todayData(string $nopek): array
+    {
+        $now = Carbon::now();
+        $absensi = $this->currentAttendance($nopek, $now);
+
+        return [
+            'id' => $absensi?->id,
+            'date' => $this->scheduleDateOf($absensi?->clock_in_time ?? $now),
+            'state' => match (true) {
+                !$absensi => 'belum_masuk',
+                $absensi->clock_out_time === null => 'sudah_masuk',
+                default => 'sudah_pulang',
+            },
+            'check_in_at' => $absensi?->clock_in_time?->toIso8601String(),
+            'check_out_at' => $absensi?->clock_out_time?->toIso8601String(),
+            'attendance_status_label' => $absensi ? str_replace(' | ', ', ', $absensi->status) : null,
+        ];
+    }
+
+    /** Endpoint: POST /api/attendance/check-in (multipart, dengan foto dan lokasi) */
+    public function checkIn(Request $request)
+    {
+        return $this->recordWithEvidence($request, 'in');
+    }
+
+    /** Endpoint: POST /api/attendance/check-out (multipart, dengan foto dan lokasi) */
+    public function checkOut(Request $request)
+    {
+        return $this->recordWithEvidence($request, 'out');
+    }
+
+    private function recordWithEvidence(Request $request, string $type)
+    {
+        $nopek = $this->ownNopek($request);
+
+        $evidence = $request->validate([
+            'latitude' => 'required|numeric|between:-90,90',
+            'longitude' => 'required|numeric|between:-180,180',
+            'accuracy' => 'required|numeric|between:0,100000',
+            'location_recorded_at' => 'required|date',
+            'is_mocked' => 'required|boolean',
+            'photo' => 'required|file|mimes:jpg,jpeg,png|max:5120',
+            'photo_taken_at' => 'required|date',
+        ], [
+            'photo.required' => 'Foto wajah wajib dikirim.',
+            'photo.mimes' => 'Foto harus berupa JPG atau PNG.',
+            'photo.max' => 'Ukuran foto paling besar 5 MB.',
+            'photo.uploaded' => 'Foto gagal dikirim. Ukurannya mungkin terlalu besar.',
+            '*' => 'Data lokasi atau foto tidak lengkap. Ulangi presensi.',
+        ]);
+
+        // Nilai false bukan bukti lokasi asli, tetapi true pasti ditolak.
+        if ($request->boolean('is_mocked')) {
+            $this->logActivity('TOLAK', "Presensi {$nopek} ditolak: lokasi palsu terdeteksi.", 'Presensi');
+
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Lokasi palsu terdeteksi. Matikan aplikasi lokasi palsu, lalu coba lagi.',
+            ], 422);
+        }
+
+        $photoPath = null;
+        try {
+            return DB::transaction(function () use ($request, $type, $nopek, $evidence, &$photoPath) {
+                // Satu per satu untuk tiap pegawai, supaya ketukan ganda tidak tercatat dua kali.
+                Karyawan::where('nopek', $nopek)->lockForUpdate()->first();
+
+                $result = $type === 'in' ? $this->clockIn($request) : $this->clockOut($request);
+                $body = $result->getData(true);
+                if (!$result->isSuccessful()) {
+                    return response()->json(['status' => 'error', 'message' => $body['message']], $result->getStatusCode());
+                }
+
+                // Disk privat: foto wajah tidak boleh bisa dibuka lewat alamat publik.
+                $photoPath = $request->file('photo')->store('presensi/' . Carbon::now()->format('Y/m'), 'local');
+                if (!$photoPath) throw new \RuntimeException('Foto presensi gagal disimpan.');
+
+                AttendanceEvidence::create([
+                    'absensi_id' => $body['data']['id'],
+                    'type' => $type,
+                    'latitude' => $evidence['latitude'],
+                    'longitude' => $evidence['longitude'],
+                    'accuracy' => $evidence['accuracy'],
+                    'photo_path' => $photoPath,
+                    'location_recorded_at' => $this->deviceTime($evidence['location_recorded_at']),
+                    'photo_taken_at' => $this->deviceTime($evidence['photo_taken_at']),
+                ]);
+
+                return response()->json([
+                    'status' => 'success',
+                    'message' => $type === 'in' ? 'Absen masuk berhasil dicatat.' : 'Absen pulang berhasil dicatat.',
+                    'data' => $this->todayData($nopek),
+                ], 201);
+            });
+        } catch (\Throwable $e) {
+            if ($photoPath) Storage::disk('local')->delete($photoPath);
+            throw $e;
+        }
+    }
+
+    private function deviceTime(string $value): Carbon
+    {
+        return Carbon::parse($value)->setTimezone(config('app.timezone'));
+    }
+
+    /** Endpoint: GET /api/attendance/{id}/photo/{type}. Hanya pemilik dan admin. */
+    public function evidencePhoto(Request $request, $id, string $type)
+    {
+        $evidence = AttendanceEvidence::with('absensi')->where('absensi_id', $id)->where('type', $type)->first();
+        $user = $request->user();
+        $allowed = $evidence && ($user->isAdmin() || ($user->nopek && $evidence->absensi->nip === $user->nopek));
+        $disk = Storage::disk('local');
+        abort_unless($allowed && $disk->exists($evidence->photo_path), 404, 'Foto tidak ditemukan.');
+
+        return $disk->response($evidence->photo_path, null, ['Cache-Control' => 'private, no-store']);
     }
 
     /** Endpoint: GET /api/attendance/history?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD */
@@ -1308,7 +1414,6 @@ public function clockIn(Request $request)
             $target = $this->getTargetTimes($schedule);
 
             $statuses = $this->calculateAttendanceStatus($absensi, $target, null);
-
 
             $absensi->status = $this->getCombinedStatus($statuses);
             $absensi->save();

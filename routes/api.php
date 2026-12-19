@@ -71,6 +71,16 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('clockout', [AbsensiController::class, 'clockOut']);
     Route::get('attendance/today', [AbsensiController::class, 'today']);
     Route::get('attendance/history', [AbsensiController::class, 'myHistory']);
+    Route::get('attendance/{id}/photo/{type}', [AbsensiController::class, 'evidencePhoto'])
+        ->whereNumber('id')->whereIn('type', ['in', 'out']);
+    Route::middleware('role:pekerja,pengawas,manager')->group(function () {
+        Route::post('attendance/check-in', [AbsensiController::class, 'checkIn']);
+        Route::post('attendance/check-out', [AbsensiController::class, 'checkOut']);
+    });
+    Route::get('leave-requests', [AttendanceRequestController::class, 'mine']);
+    Route::get('leave-requests/{id}', [AttendanceRequestController::class, 'showMine'])->whereNumber('id');
+    Route::get('leave-requests/{id}/attachment', [AttendanceRequestController::class, 'attachment'])->whereNumber('id');
+    Route::get('dashboard/summary', [DashboardController::class, 'mySummary']);
     // Koreksi langsung mengubah jam absen, jadi hanya untuk akun admin.
     Route::post('absensi/koreksi', [AbsensiController::class, 'ajukanKoreksi'])
         ->middleware('role:admin,super admin,hr admin,lokasi admin');

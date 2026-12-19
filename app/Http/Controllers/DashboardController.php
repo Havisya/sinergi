@@ -2,6 +2,7 @@
 
 use App\Models\Absensi;
 use App\Models\Karyawan;
+use App\Models\LeaveQuota;
 use App\Models\AttendanceRequest; // Untuk data Cuti/Izin
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -10,6 +11,28 @@ use Illuminate\Support\Facades\Log;
 
 class DashboardController extends Controller
 {
+    /** Endpoint: GET /api/dashboard/summary. Ringkasan milik akun yang login. */
+    public function mySummary(Request $request)
+    {
+        $nopek = $request->user()->nopek;
+        abort_if(!$nopek, 422, 'Akun ini belum memiliki NOPEK. Hubungi administrator.');
+
+        $quota = LeaveQuota::find($nopek);
+        $last = Absensi::where('nip', $nopek)->orderByDesc('clock_in_time')->first();
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Data berhasil diambil',
+            'data' => [
+                // Rumus dan periodenya belum diputuskan tim.
+                'attendance_ratio' => null,
+                'attendance_ratio_period' => null,
+                'annual_leave_remaining' => $quota ? max(0, $quota->annual_quota - $quota->leave_taken) : null,
+                'last_attendance_at' => ($last?->clock_out_time ?? $last?->clock_in_time)?->toIso8601String(),
+            ],
+        ]);
+    }
+
     /**
      * Endpoint BARU: Mendapatkan semua statistik yang dibutuhkan dashboard.
      * Endpoint: GET /api/dashboard/stats

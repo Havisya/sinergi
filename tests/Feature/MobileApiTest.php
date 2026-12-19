@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Absensi;
+use App\Models\AttendanceEvidence;
 use App\Models\AttendanceRequest;
 use App\Models\Karyawan;
 use App\Models\LeaveQuota;
@@ -10,7 +11,10 @@ use App\Models\PermitQuota;
 use App\Models\Schedule;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Laravel\Sanctum\Sanctum;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
@@ -70,6 +74,17 @@ class MobileApiTest extends TestCase
         $this->getJson('/api/attendance/today')
             ->assertStatus(500)->assertJsonPath('message', 'Terjadi kesalahan server.');
         $this->getJson('/api/attendance/history?start_date=2026-12-01&end_date=2026-12-31')->assertStatus(500);
+    }
+
+    /** Teks di luar tag PHP ikut terkirim ke aplikasi dan merusak foto serta PDF. */
+    public function test_php_files_do_not_print_stray_text(): void
+    {
+        foreach (['app', 'bootstrap', 'config', 'routes'] as $folder) {
+            foreach (File::allFiles(base_path($folder)) as $file) {
+                if ($file->getExtension() !== 'php') continue;
+                $this->assertStringStartsWith('<?php', $file->getContents(), $file->getPathname());
+            }
+        }
     }
 
     // --- Login dan profil ---
@@ -284,6 +299,89 @@ class MobileApiTest extends TestCase
         }
     }
 
+    // --- Presensi dengan foto dan lokasi ---
+
+    public function test_check_in_and_out_store_photo_and_location_privately(): void
+    {
+        Storage::fake('local');
+        $this->actAs('pekerja', '100');
+
+        $this->post('/api/attendance/check-in', $this->evidence())
+            ->assertStatus(201)
+            ->assertJsonPath('data.state', 'sudah_masuk')
+            ->assertJsonPath('data.check_in_at', '2026-12-16T07:20:00+07:00');
+        $this->post('/api/attendance/check-in', $this->evidence())
+            ->assertStatus(409)->assertJsonPath('message', 'Anda sudah absen masuk.');
+
+        $this->travelTo('2026-12-16 16:05:00');
+        $this->post('/api/attendance/check-out', $this->evidence())
+            ->assertStatus(201)->assertJsonPath('data.state', 'sudah_pulang');
+
+        $this->assertSame(['in', 'out'], AttendanceEvidence::orderBy('id')->pluck('type')->all());
+        $evidence = AttendanceEvidence::first();
+        $this->assertEqualsWithDelta(1.0456123, (float) $evidence->latitude, 0.0000001);
+        $this->assertSame('2026-12-16 07:19:30', $evidence->photo_taken_at->toDateTimeString()); // dari 00:19:30Z
+        $this->assertCount(2, Storage::disk('local')->allFiles());
+
+        $url = "/api/attendance/{$evidence->absensi_id}/photo/in";
+        $this->get($url)->assertOk()->assertHeader('Content-Type', 'image/jpeg');
+        foreach (['pekerja', 'manager', 'pengawas'] as $role) {
+            $this->actAs($role, '200');
+            $this->get($url)->assertStatus(404);
+        }
+        $this->actAs('admin', null);
+        $this->get($url)->assertOk();
+    }
+
+    public function test_bad_evidence_is_refused_and_nothing_is_saved(): void
+    {
+        Storage::fake('local');
+        $this->actAs('pekerja', '100');
+
+        foreach ([
+            ['is_mocked' => '1'], ['is_mocked' => null], ['photo' => null], ['latitude' => '91'], ['longitude' => 'abc'],
+            ['photo' => UploadedFile::fake()->create('foto.jpg', 10, 'application/pdf')],
+            ['photo' => UploadedFile::fake()->image('foto.jpg')->size(5121)],
+        ] as $change) {
+            $this->post('/api/attendance/check-in', $change + $this->evidence())->assertStatus(422);
+        }
+        $this->post('/api/attendance/check-in', ['nip' => '200'] + $this->evidence())->assertStatus(403);
+        $this->post('/api/attendance/check-out', $this->evidence())->assertStatus(409);
+
+        $this->assertSame(0, Absensi::count());
+        $this->assertSame([], Storage::disk('local')->allFiles());
+        $this->assertDatabaseHas('activity_logs', ['action' => 'TOLAK']);
+    }
+
+    public function test_attendance_is_not_saved_when_the_evidence_fails(): void
+    {
+        Storage::fake('local');
+        $this->actAs('pekerja', '100');
+        Schema::drop('attendance_evidences');
+
+        $this->post('/api/attendance/check-in', $this->evidence())->assertStatus(500);
+        $this->assertSame(0, Absensi::count());
+        $this->assertSame([], Storage::disk('local')->allFiles());
+    }
+
+    // --- Dashboard ---
+
+    public function test_dashboard_summary_is_personal(): void
+    {
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/dashboard/summary')->assertOk()->assertJsonPath('data', [
+            'attendance_ratio' => null, 'attendance_ratio_period' => null,
+            'annual_leave_remaining' => null, 'last_attendance_at' => null,
+        ]);
+
+        LeaveQuota::create(['nopek' => '100', 'annual_quota' => 12, 'leave_taken' => 3]);
+        $this->record('100', '2026-12-15 07:20:00');
+        $this->record('200', '2026-12-16 07:00:00');
+        $this->getJson('/api/dashboard/summary')
+            ->assertJsonPath('data.annual_leave_remaining', 9)
+            ->assertJsonPath('data.last_attendance_at', '2026-12-15T07:20:00+07:00');
+    }
+
     // --- Riwayat ---
 
     public function test_history_contains_only_own_days_in_the_range(): void
@@ -430,7 +528,72 @@ class MobileApiTest extends TestCase
         $this->assertSame('Pending', $request->fresh()->status);
     }
 
+    public function test_my_requests_show_every_status_and_the_decision(): void
+    {
+        $old = $this->leave('100', 'Cuti Tahunan', '2026-12-18'); // Jumat
+        $old->update(['date_to' => '2026-12-21']); // Senin
+        $new = $this->leave('100', 'Izin Sakit', '2026-12-22');
+        $other = $this->leave('200', 'Izin Sakit', '2026-12-22');
+        $this->actAs('manager', '300');
+        $this->postJson("/api/absensi/approve/{$old->id}", ['reviewer_notes' => 'Silakan'])->assertOk();
+
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/leave-requests?per_page=1')
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $new->id)
+            ->assertJsonPath('data.0.status', 'menunggu')
+            ->assertJsonPath('meta', ['current_page' => 1, 'per_page' => 1, 'total' => 2, 'last_page' => 2]);
+        $this->getJson('/api/leave-requests?status=disetujui')
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.type', 'cuti')
+            ->assertJsonPath('data.0.duration_days', 2)
+            ->assertJsonPath('data.0.reviewer_name', 'Andi')
+            ->assertJsonPath('data.0.review_note', 'Silakan')
+            ->assertJsonPath('data.0.reviewed_at', '2026-12-16T07:20:00+07:00');
+        $this->getJson('/api/leave-requests?status=lain')->assertStatus(422);
+        $this->getJson("/api/leave-requests/{$new->id}")->assertOk()->assertJsonPath('data.type_label', 'Izin Sakit');
+        $this->getJson("/api/leave-requests/{$other->id}")->assertStatus(404);
+    }
+
+    public function test_request_attachment_is_private(): void
+    {
+        Storage::fake('local');
+        $this->actAs('pekerja', '100');
+        $body = ['type' => 'Izin Sakit', 'date_from' => '2026-12-21', 'date_to' => '2026-12-21', 'reason' => 'Demam'];
+        $url = '/api/absensi/approval-requests';
+
+        $this->post($url, $body + ['attachment' => UploadedFile::fake()->create('virus.exe', 10, 'application/x-msdownload')])
+            ->assertStatus(422)->assertJsonPath('message', 'Lampiran harus berupa PDF, JPG, atau PNG.');
+        $this->post($url, $body + ['attachment' => UploadedFile::fake()->create('besar.pdf', 5121, 'application/pdf')])
+            ->assertStatus(422)->assertJsonPath('message', 'Ukuran lampiran paling besar 5 MB.');
+        $id = $this->post($url, $body + ['attachment' => UploadedFile::fake()->create('surat dokter.pdf', 100, 'application/pdf')])
+            ->assertStatus(201)->assertJsonMissingPath('attachment_path')->json('id');
+        $this->assertCount(1, Storage::disk('local')->allFiles());
+
+        $file = "/api/leave-requests/{$id}/attachment";
+        $this->getJson("/api/leave-requests/{$id}")
+            ->assertJsonPath('data.attachment_name', 'surat dokter.pdf')->assertJsonPath('data.attachment_url', url($file));
+        $this->get($file)->assertOk()->assertDownload('surat dokter.pdf');
+        $this->actAs('pekerja', '200');
+        $this->get($file)->assertStatus(404);
+        $this->actAs('manager', '300');
+        $this->get($file)->assertOk();
+
+        $this->actAs('pekerja', '100');
+        $this->deleteJson("{$url}/{$id}")->assertStatus(204);
+        $this->assertSame([], Storage::disk('local')->allFiles());
+    }
+
     // --- Pembantu ---
+
+    private function evidence(): array
+    {
+        return [
+            'latitude' => '1.0456123', 'longitude' => '101.4502211', 'accuracy' => '8.5', 'is_mocked' => '0',
+            'location_recorded_at' => '2026-12-16T07:19:00+07:00', 'photo_taken_at' => '2026-12-16T00:19:30Z',
+            'photo' => UploadedFile::fake()->image('presensi.jpg'),
+        ];
+    }
 
     private function user(string $role, ?string $nopek): User
     {
@@ -511,7 +674,6 @@ class MobileApiTest extends TestCase
             $table->text('details')->nullable();
             $table->string('status')->default('Pending');
             $table->boolean('quota_deducted')->default(false);
-            $table->text('reviewer_notes')->nullable();
             $table->timestamps();
         });
 
@@ -523,6 +685,8 @@ class MobileApiTest extends TestCase
             '2025_11_14_045301_add_schedule_name_to_schedules_table',
             '2025_10_23_041939_create_personal_access_tokens_table',
             '2025_10_23_085819_create_activity_logs_table',
+            '2026_12_20_000000_create_attendance_evidences_table',
+            '2026_12_20_000001_add_attachment_and_review_to_attendance_requests_table',
         ] as $migration) {
             (require database_path("migrations/{$migration}.php"))->up();
         }
