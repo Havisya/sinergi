@@ -29,7 +29,7 @@ Route::get('test-json', function () {
     return response()->json(['status' => 'success', 'message' => 'API is working']);
 });
 
-Route::post('/login', [LoginController::class, 'login'])->name('api.login.post');
+Route::post('/login', [LoginController::class, 'login'])->middleware('throttle:login')->name('api.login.post');
 Route::get('/login', function () {
     return response()->json(['status' => 'error', 'message' => 'Unauthenticated.'], 401);
 })->name('login');

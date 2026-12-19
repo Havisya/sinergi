@@ -34,6 +34,9 @@ class AbsensiController extends Controller {
     // Batas waktu pencarian entri absensi terbuka (48 jam)
     const MAX_OPEN_ABSENCE_SEARCH_HOURS = 48;
 
+    // Mulai jam 21:00 clock-in dihitung untuk jadwal besok, jadi paling awal 3 jam
+    const MAX_EARLY_BEFORE_MIDNIGHT_MINUTES = 180;
+
     // Presensi terbuka yang lebih lama dari ini dianggap lupa absen pulang
     const MAX_OPEN_SHIFT_HOURS = 16;
 
@@ -270,7 +273,34 @@ private function getCombinedStatus(array $statuses) {
     }
 
     return $displayStatusIn . ' | ' . $displayStatusOut;
-}private function calculateAttendanceStatus(Absensi $absensi, $targetTimes, $overtimeRecord) {
+}
+
+/**
+ * Waktu masuk seharusnya untuk sebuah clock-in, lengkap dengan tanggalnya.
+ *
+ * Di sekitar tengah malam, tanggal clock-in bisa berbeda dari tanggal shift:
+ * datang 23:50 untuk shift 00:00, atau terlambat 00:10 untuk shift 23:00.
+ */
+private function targetInFor(Carbon $clockIn, array $targetTimes): Carbon {
+    $target = Carbon::parse($clockIn->toDateString() . ' ' . $targetTimes['in']);
+
+    // Datang lebih awal untuk shift yang mulai lewat tengah malam.
+    $next = $target->copy()->addDay();
+    if ($clockIn->copy()->addMinutes(self::MAX_EARLY_BEFORE_MIDNIGHT_MINUTES)->greaterThanOrEqualTo($next)) {
+        return $next;
+    }
+
+    // Datang terlambat, setelah tengah malam, untuk shift semalam.
+    $previous = $target->copy()->subDay();
+    if ($targetTimes['cross_day']
+        && $previous->copy()->addMinutes(self::MAX_LATE_FOR_RECORDED_ABSENCE_MINUTES)->greaterThanOrEqualTo($clockIn)) {
+        return $previous;
+    }
+
+    return $target;
+}
+
+private function calculateAttendanceStatus(Absensi $absensi, $targetTimes, $overtimeRecord) {
     // 1. Validasi awal jika jadwal salah atau tidak ditemukan
     if ($targetTimes['error'] ?? false) {
         return ['status_in' => 'ERROR', 'status_out' => 'Jadwal Salah', 'overtime_status' => 'Normal'];
@@ -288,10 +318,11 @@ private function getCombinedStatus(array $statuses) {
 
     // --- LOGIKA CLOCK IN (MASUK) ---
     $clockInTime = $absensi->clock_in_time;
-    $targetIn = Carbon::parse($clockInTime->toDateString() . ' ' . $targetTimes['in']);
+    $targetIn = $this->targetInFor($clockInTime, $targetTimes);
 
-    $targetInMinutes = $this->timeToMinutes($targetIn);
-    $clockInMinutes = $this->timeToMinutes($clockInTime);
+    // Menit dihitung dari tanggal dan jam lengkap supaya benar saat lewat tengah malam.
+    $targetInMinutes = intdiv($targetIn->getTimestamp(), 60);
+    $clockInMinutes = intdiv($clockInTime->getTimestamp(), 60);
 
     // Batas Toleransi (misal 1 menit untuk handle detik)
     $onTimeMaxMinutes = $targetInMinutes + self::TIME_TOLERANCE_MINUTES;
@@ -314,7 +345,7 @@ private function getCombinedStatus(array $statuses) {
     $statusClockOut = 'N/A';
     $overtimeStatus = 'Normal';
     $clockOutTime = $absensi->clock_out_time;
-    $targetOutTime = Carbon::parse($clockInTime->toDateString() . ' ' . $targetTimes['out_standard']);
+    $targetOutTime = Carbon::parse($targetIn->toDateString() . ' ' . $targetTimes['out_standard']);
 
     if (!$clockOutTime) {
         $statusClockOut = 'Belum Absen Pulang';
@@ -372,8 +403,14 @@ private function getCombinedStatus(array $statuses) {
             if ($targetTimes['error'] || ($targetTimes['in'] === '00:00:00' && $targetTimes['out_standard'] === '23:59:00')) {
                 return 'none'; // 'none' berarti tidak ada jadwal (Libur)
             }
+            // Shift 00:00 biasanya sudah clock-in malam sebelumnya.
             $absensi = Absensi::where('nip', $nip)
-                ->whereDate('clock_in_time', $today)
+                ->when(
+                    $targetTimes['in'] === '00:00:00',
+                    fn ($q) => $q->where('clock_in_time', '>=', Carbon::parse($today)->subDay()->setTime(21, 0))
+                        ->where('clock_in_time', '<', Carbon::parse($today)->setTime(21, 0)),
+                    fn ($q) => $q->whereDate('clock_in_time', $today)
+                )
                 ->first();
 
             $targetIn = Carbon::parse($today . ' ' . $targetTimes['in']);
@@ -526,10 +563,6 @@ private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter
 
                 $attendanceStatuses = $this->calculateAttendanceStatus($record, $target, $overtimeRecord);
 
-                // Fix Status Tepat Waktu shift 00:00
-                if ($target['in'] === '00:00:00' && $clockIn->hour >= 23) {
-                    $attendanceStatuses['status_in'] = 'Tepat Waktu';
-                }
 
                 $finalDisplayStatus = $this->getCombinedStatus($attendanceStatuses);
 
@@ -1276,10 +1309,6 @@ public function clockIn(Request $request)
 
             $statuses = $this->calculateAttendanceStatus($absensi, $target, null);
 
-            // Override Tepat Waktu untuk shift 00:00 yang tapping jam 23:xx
-            if ($target['in'] === '00:00:00' && $clockTime->hour >= 23) {
-                $statuses['status_in'] = 'Tepat Waktu';
-            }
 
             $absensi->status = $this->getCombinedStatus($statuses);
             $absensi->save();
@@ -1412,10 +1441,6 @@ public function ajukanKoreksi(Request $request)
 
         $statuses = $this->calculateAttendanceStatus($absensi, $target, $overtimeRecord);
 
-        // Override Tepat Waktu untuk Shift 00:00 jika tapping/koreksi di jam 23:xx
-        if ($target['in'] === '00:00:00' && $carbonTime->hour >= 23) {
-            $statuses['status_in'] = 'Tepat Waktu';
-        }
 
         $absensi->status = $this->getCombinedStatus($statuses);
         $absensi->alasan_koreksi = $request->alasan;

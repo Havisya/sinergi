@@ -4,6 +4,7 @@ use App\Models\AttendanceRequest;
 use App\Models\Karyawan;
 use App\Models\LeaveQuota;
 use App\Models\PermitQuota;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
@@ -197,7 +198,13 @@ class AttendanceRequestController extends Controller
      */
     public function update(Request $request, $id)
     {
-        $attendanceRequest = AttendanceRequest::findOrFail($id);
+        // Dikunci supaya tidak berubah saat sedang disetujui atau ditolak.
+        return DB::transaction(fn () => $this->updateLocked($request, $id));
+    }
+
+    private function updateLocked(Request $request, $id)
+    {
+        $attendanceRequest = AttendanceRequest::lockForUpdate()->findOrFail($id);
         $this->authorizeOwner($request, $attendanceRequest);
 
         if ($attendanceRequest->status !== 'Pending') {
@@ -252,7 +259,12 @@ class AttendanceRequestController extends Controller
      */
     public function destroy(Request $request, $id)
     {
-        $attendanceRequest = AttendanceRequest::findOrFail($id);
+        return DB::transaction(fn () => $this->destroyLocked($request, $id));
+    }
+
+    private function destroyLocked(Request $request, $id)
+    {
+        $attendanceRequest = AttendanceRequest::lockForUpdate()->findOrFail($id);
         $this->authorizeOwner($request, $attendanceRequest);
 
         // Menghapus pengajuan yang sudah diproses akan menghilangkan catatan kuota.
@@ -291,7 +303,28 @@ class AttendanceRequestController extends Controller
 
     private function processRequest(Request $request, $id, $status)
     {
-        $attendanceRequest = AttendanceRequest::findOrFail($id);
+        $request->validate([
+            'reviewer_notes' => 'nullable|string|max:500',
+        ]);
+
+        try {
+            return DB::transaction(fn () => $this->decideLocked($request, $id, $status));
+        } catch (ModelNotFoundException $e) {
+            throw $e;
+        } catch (\DomainException $e) {
+            // Kuota tidak cukup: tidak ada yang tersimpan, alasannya ditampilkan.
+            return response()->json(['message' => $e->getMessage()], 422);
+        } catch (\Exception $e) {
+            Log::error("Error processing request ID {$id}: " . $e->getMessage());
+
+            return response()->json(['message' => 'Gagal memproses permintaan. Coba lagi nanti.'], 500);
+        }
+    }
+
+    /** Dipanggil di dalam transaksi. Baris dikunci supaya hanya satu keputusan yang tersimpan. */
+    private function decideLocked(Request $request, $id, $status)
+    {
+        $attendanceRequest = AttendanceRequest::lockForUpdate()->findOrFail($id);
 
         $reviewerNopek = $request->user()->nopek;
         if ($reviewerNopek && $attendanceRequest->nopek === $reviewerNopek) {
@@ -302,43 +335,24 @@ class AttendanceRequestController extends Controller
             return response()->json(['message' => "Permintaan sudah berstatus '{$attendanceRequest->status}'."], 409);
         }
 
-        $request->validate([
-            'reviewer_notes' => 'nullable|string|max:500',
+        $attendanceRequest->update([
+            'status' => $status,
+            'reviewer_notes' => $request->input('reviewer_notes'),
         ]);
 
-        try {
-            DB::beginTransaction();
-
-            $attendanceRequest->update([
-                'status' => $status,
-                'reviewer_notes' => $request->input('reviewer_notes'),
-            ]);
-
-            if ($status === 'Approved') {
-                $this->updateQuotaBasedOnRequest($attendanceRequest);
-            }
-
-            $this->logActivity(
-                $status === 'Approved' ? 'APPROVE' : 'REJECT',
-                "{$status} permintaan {$attendanceRequest->type} dari {$attendanceRequest->employee_name} ({$attendanceRequest->date_from->format('Y-m-d')})",
-                'Presensi'
-            );
-
-
-            DB::commit();
-            Log::info("Pengajuan Presensi ID: {$id} ({$attendanceRequest->type}) dari {$attendanceRequest->employee_name} berhasil diubah statusnya menjadi: {$status}.");
-
-            return response()->json(['message' => "Permintaan berhasil di{$status}."], 200);
-
-        } catch (\Exception $e) {
-            DB::rollBack();
-            Log::error("Error processing request ID {$id}: " . $e->getMessage());
-
-            // Tangkap error kuota tidak cukup atau error database lainnya
-            $errorMessage = str_contains($e->getMessage(), 'kuota') ? $e->getMessage() : 'Gagal memproses permintaan dan memotong kuota. Cek log server untuk detail.';
-
-            return response()->json(['message' => $errorMessage, 'error_detail' => $e->getMessage()], 500);
+        if ($status === 'Approved') {
+            $this->updateQuotaBasedOnRequest($attendanceRequest);
         }
+
+        $this->logActivity(
+            $status === 'Approved' ? 'APPROVE' : 'REJECT',
+            "{$status} permintaan {$attendanceRequest->type} dari {$attendanceRequest->employee_name} ({$attendanceRequest->date_from->format('Y-m-d')})",
+            'Presensi'
+        );
+
+        Log::info("Pengajuan Presensi ID: {$id} ({$attendanceRequest->type}) dari {$attendanceRequest->employee_name} berhasil diubah statusnya menjadi: {$status}.");
+
+        return response()->json(['message' => "Permintaan berhasil di{$status}."], 200);
     }
 
     /**
@@ -368,7 +382,7 @@ class AttendanceRequestController extends Controller
                 case 'Izin Cuti':
                 case 'Cuti Tahunan':
                     // Menggunakan LeaveQuota untuk cuti tahunan
-                    $quota = LeaveQuota::firstOrCreate(
+                    $quota = LeaveQuota::lockForUpdate()->firstOrCreate(
                         ['nopek' => $nopek],
                         ['annual_quota' => 12, 'leave_taken' => 0, 'sick_leave_taken' => 0]
                     );
@@ -376,7 +390,7 @@ class AttendanceRequestController extends Controller
                     $sisaCuti = $quota->annual_quota - $quota->leave_taken;
 
                     if ($sisaCuti < $daysTaken) {
-                         throw new \Exception("Kuota cuti tahunan tidak cukup. Tersisa: " . $sisaCuti . " hari.");
+                         throw new \DomainException("Kuota cuti tahunan tidak cukup. Tersisa: " . $sisaCuti . " hari.");
                     }
 
                     $quota->leave_taken += $daysTaken;
@@ -388,7 +402,7 @@ class AttendanceRequestController extends Controller
                 case 'Izin Sakit':
                 case 'Izin Khusus':
                     // Menggunakan PermitQuota untuk izin khusus/sakit
-                    $quota = PermitQuota::firstOrCreate(
+                    $quota = PermitQuota::lockForUpdate()->firstOrCreate(
                         ['nopek' => $nopek],
                         ['permit_quota' => 5, 'permit_taken' => 0]
                     );
@@ -396,7 +410,7 @@ class AttendanceRequestController extends Controller
                     $sisaIzin = $quota->permit_quota - $quota->permit_taken;
 
                     if ($sisaIzin < $daysTaken) {
-                         throw new \Exception("Kuota izin tidak cukup. Tersisa: " . $sisaIzin . " hari.");
+                         throw new \DomainException("Kuota izin tidak cukup. Tersisa: " . $sisaIzin . " hari.");
                     }
 
                     $quota->permit_taken += $daysTaken;
@@ -412,6 +426,8 @@ class AttendanceRequestController extends Controller
             // Tandai sudah dipotong
             $request->update(['quota_deducted' => true]);
 
+        } catch (\DomainException $e) {
+            throw $e;
         } catch (\Exception $e) {
             Log::error("FATAL: Gagal memotong kuota untuk NOP: {$nopek}, Tipe: {$type}. Error: " . $e->getMessage());
             throw $e;

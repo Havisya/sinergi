@@ -5,10 +5,14 @@ namespace Tests\Feature;
 use App\Models\Absensi;
 use App\Models\AttendanceRequest;
 use App\Models\Karyawan;
+use App\Models\LeaveQuota;
+use App\Models\PermitQuota;
+use App\Models\Schedule;
 use App\Models\User;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 use Laravel\Sanctum\Sanctum;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\TestCase;
 
 /**
@@ -69,6 +73,23 @@ class MobileApiTest extends TestCase
     }
 
     // --- Login dan profil ---
+
+    public function test_login_attempts_are_limited_per_account(): void
+    {
+        $this->user('pekerja', '100');
+        $wrong = ['email' => 'andi@contoh.com', 'password' => 'salah'];
+
+        for ($i = 0; $i < 5; $i++) $this->postJson('/api/login', $wrong)->assertStatus(422);
+        $this->postJson('/api/login', ['email' => ' ANDI@contoh.com'] + $wrong)
+            ->assertStatus(429)->assertHeader('Retry-After')
+            ->assertJsonPath('message', 'Terlalu banyak percobaan login. Coba lagi dalam 1 menit.');
+
+        // Akun lain di jaringan yang sama tidak ikut terkunci.
+        $this->postJson('/api/login', ['email' => 'lain@contoh.com'] + $wrong)->assertStatus(422);
+
+        $this->travel(61)->seconds();
+        $this->postJson('/api/login', ['email' => 'andi@contoh.com', 'password' => 'rahasia123'])->assertOk();
+    }
 
     public function test_login_and_me_return_nopek_and_position(): void
     {
@@ -156,6 +177,60 @@ class MobileApiTest extends TestCase
         $this->assertState('sudah_masuk');
         $this->postJson('/api/clockout')->assertOk();
         $this->assertState('sudah_pulang');
+    }
+
+    /** @return array<string, array{string, string, ?string, string}> */
+    public static function shifts(): array
+    {
+        return [
+            'shift 00 datang 23:50' => ['00:00-08:00', '2026-12-15 23:50:00', '2026-12-16 08:05:00', 'Tepat Waktu'],
+            'shift 00 datang 22:30' => ['00:00-08:00', '2026-12-15 22:30:00', '2026-12-16 08:05:00', 'Tepat Waktu'],
+            'shift 00 belum pulang' => ['00:00-08:00', '2026-12-15 23:50:00', null, 'Tepat Waktu | Belum Keluar'],
+            'shift 00 pulang cepat' => ['00:00-08:00', '2026-12-15 23:50:00', '2026-12-16 07:00:00', 'Tepat Waktu | Pulang Cepat'],
+            'shift 00 lembur' => ['00:00-08:00', '2026-12-15 23:50:00', '2026-12-16 09:00:00', 'Tepat Waktu | Lembur'],
+            'shift 00 terlambat' => ['00:00-08:00', '2026-12-16 00:20:00', '2026-12-16 08:05:00', 'Terlambat (20m) | Tepat Waktu'],
+            'shift 23 tepat waktu' => ['23:00-07:00', '2026-12-15 22:50:00', '2026-12-16 07:05:00', 'Tepat Waktu'],
+            'shift 23 terlambat lewat tengah malam' => ['23:00-07:00', '2026-12-16 00:10:00', '2026-12-16 07:05:00', 'Terlambat (70m) | Tepat Waktu'],
+            'shift 16 pulang lewat tengah malam' => ['16:00-00:00', '2026-12-15 15:55:00', '2026-12-16 00:05:00', 'Tepat Waktu'],
+            'shift pagi' => ['07:30 - 16:00', '2026-12-16 07:20:00', '2026-12-16 16:05:00', 'Tepat Waktu'],
+            'shift pagi terlambat' => ['07:30 - 16:00', '2026-12-16 07:40:00', '2026-12-16 15:00:00', 'Terlambat (10m) | Pulang Cepat'],
+            'shift pagi baru tap sore' => ['07:30 - 16:00', '2026-12-16 16:05:00', null, 'Tidak Hadir'],
+            'shift pagi baru tap malam' => ['07:30 - 16:00', '2026-12-15 21:30:00', null, 'Tidak Hadir'],
+        ];
+    }
+
+    #[DataProvider('shifts')]
+    public function test_status_per_shift(string $shift, string $in, ?string $out, string $expected): void
+    {
+        Schedule::create([
+            'start_date' => '2026-12-01', 'end_date' => '2026-12-31', 'shift_type' => 'Pagi', 'work_system' => 'Shift',
+            'supervisor' => '-', 'schedule' => $shift, 'employee_nipeks' => ['100'], 'status' => 'Aktif',
+        ]);
+        $this->actAs('pekerja', '100');
+
+        $this->travelTo($in);
+        $this->postJson('/api/clockin')->assertStatus(201);
+        if ($out) {
+            $this->travelTo($out);
+            $this->postJson('/api/clockout')->assertOk();
+        }
+
+        $this->assertSame($expected, Absensi::sole()->status);
+        // Riwayat menghitung ulang statusnya dan harus memberi hasil yang sama.
+        $this->getJson('/api/attendance/history?start_date=2026-12-01&end_date=2026-12-31')
+            ->assertJsonPath('data.days.0.status_label', str_replace(' | ', ', ', $expected));
+    }
+
+    public function test_roster_shows_early_midnight_shift_as_present(): void
+    {
+        Schedule::create([
+            'start_date' => '2026-12-01', 'end_date' => '2026-12-31', 'shift_type' => 'Pagi', 'work_system' => 'Shift',
+            'supervisor' => '-', 'schedule' => '00:00-08:00', 'employee_nipeks' => ['100'], 'status' => 'Aktif',
+        ]);
+        $this->record('100', '2026-12-15 23:50:00');
+        $this->actAs('admin', null);
+
+        $this->getJson('/api/absensi/roster-statuses?nipeks[]=100&date=2026-12-16')->assertOk()->assertJson(['100' => 'green']);
     }
 
     public function test_evening_shift_can_clock_out_after_midnight(): void
@@ -315,6 +390,46 @@ class MobileApiTest extends TestCase
         $this->assertDatabaseHas('leave_quotas', ['nopek' => '200', 'leave_taken' => 1]);
     }
 
+    public function test_small_quota_is_refused_with_the_reason(): void
+    {
+        LeaveQuota::create(['nopek' => '200', 'annual_quota' => 12, 'leave_taken' => 12]);
+        PermitQuota::create(['nopek' => '200', 'permit_quota' => 5, 'permit_taken' => 5]);
+        $leave = $this->leave('200', 'Cuti Tahunan', '2026-12-21');
+        $permit = $this->leave('200', 'Izin Sakit', '2026-12-21');
+        $this->actAs('manager', '300');
+
+        $this->postJson("/api/absensi/approve/{$leave->id}")
+            ->assertStatus(422)->assertExactJson(['message' => 'Kuota cuti tahunan tidak cukup. Tersisa: 0 hari.']);
+        $this->postJson("/api/absensi/approve/{$permit->id}")
+            ->assertStatus(422)->assertExactJson(['message' => 'Kuota izin tidak cukup. Tersisa: 0 hari.']);
+        $this->assertSame(['Pending', 'Pending'], [$leave->fresh()->status, $permit->fresh()->status]);
+
+        $this->postJson("/api/absensi/reject/{$leave->id}", ['reviewer_notes' => 'Kuota habis'])->assertOk();
+        $this->assertSame('Kuota habis', $leave->fresh()->reviewer_notes);
+    }
+
+    public function test_decided_request_cannot_be_decided_again(): void
+    {
+        $request = $this->leave('200', 'Cuti Tahunan', '2026-12-21');
+        $this->actAs('manager', '300');
+
+        $this->postJson("/api/absensi/approve/{$request->id}")->assertOk();
+        $this->postJson("/api/absensi/approve/{$request->id}")->assertStatus(409);
+        $this->postJson("/api/absensi/reject/{$request->id}")->assertStatus(409);
+        $this->assertSame(1, LeaveQuota::find('200')->leave_taken);
+    }
+
+    public function test_technical_details_of_a_failed_decision_stay_on_the_server(): void
+    {
+        $request = $this->leave('200', 'Cuti Tahunan', '2026-12-21');
+        Schema::drop('leave_quotas');
+        $this->actAs('manager', '300');
+
+        $this->postJson("/api/absensi/approve/{$request->id}")
+            ->assertStatus(500)->assertExactJson(['message' => 'Gagal memproses permintaan. Coba lagi nanti.']);
+        $this->assertSame('Pending', $request->fresh()->status);
+    }
+
     // --- Pembantu ---
 
     private function user(string $role, ?string $nopek): User
@@ -404,6 +519,8 @@ class MobileApiTest extends TestCase
             '2025_10_13_030914_create_schedules_table',
             '2025_10_15_012321_create_overtimes_table',
             '2025_10_20_024425_create_leave_quotas_table',
+            '2025_10_20_093959_create_permit_quotas_table',
+            '2025_11_14_045301_add_schedule_name_to_schedules_table',
             '2025_10_23_041939_create_personal_access_tokens_table',
             '2025_10_23_085819_create_activity_logs_table',
         ] as $migration) {
