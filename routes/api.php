@@ -77,8 +77,11 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('attendance/check-in', [AbsensiController::class, 'checkIn']);
         Route::post('attendance/check-out', [AbsensiController::class, 'checkOut']);
     });
-    Route::get('leave-requests', [AttendanceRequestController::class, 'mine']);
-    Route::get('leave-requests/{id}', [AttendanceRequestController::class, 'showMine'])->whereNumber('id');
+    // Sama dengan role yang boleh mengirim pengajuan (lihat approval-requests).
+    Route::middleware('role:pekerja,pengawas,admin,super admin')->group(function () {
+        Route::get('leave-requests', [AttendanceRequestController::class, 'mine']);
+        Route::get('leave-requests/{id}', [AttendanceRequestController::class, 'showMine'])->whereNumber('id');
+    });
     Route::get('leave-requests/{id}/attachment', [AttendanceRequestController::class, 'attachment'])->whereNumber('id');
     Route::get('dashboard/summary', [DashboardController::class, 'mySummary']);
     // Koreksi langsung mengubah jam absen, jadi hanya untuk akun admin.

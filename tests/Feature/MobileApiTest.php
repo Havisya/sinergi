@@ -553,6 +553,10 @@ class MobileApiTest extends TestCase
         $this->getJson('/api/leave-requests?status=lain')->assertStatus(422);
         $this->getJson("/api/leave-requests/{$new->id}")->assertOk()->assertJsonPath('data.type_label', 'Izin Sakit');
         $this->getJson("/api/leave-requests/{$other->id}")->assertStatus(404);
+
+        // Manager tidak dapat mengirim pengajuan, jadi aplikasi harus tahu dari awal.
+        $this->actAs('manager', '300');
+        $this->getJson('/api/leave-requests')->assertStatus(403);
     }
 
     public function test_request_attachment_is_private(): void
