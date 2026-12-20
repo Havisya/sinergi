@@ -18,6 +18,7 @@ use App\Http\Controllers\Api\AdminProfileController;
 use App\Http\Controllers\Api\AuditLogController;
 use App\Http\Controllers\Api\CompanySettingController;
 use App\Http\Controllers\Api\LocationController;
+use App\Http\Controllers\Api\PasswordOtpController;
 use App\Http\Controllers\Api\PasswordResetController;
 
 /*
@@ -36,6 +37,13 @@ Route::get('/login', function () {
 
 Route::post('forgot-password/send-link', [PasswordResetController::class, 'sendResetLink']);
 Route::post('forgot-password/reset', [PasswordResetController::class, 'reset']);
+
+// Lupa password di aplikasi mobile (kode OTP lewat email)
+Route::post('password-otp/request', [PasswordOtpController::class, 'send'])->middleware('throttle:password-otp-request');
+Route::middleware('throttle:password-otp-check')->group(function () {
+    Route::post('password-otp/verify', [PasswordOtpController::class, 'verify']);
+    Route::post('password-otp/reset', [PasswordOtpController::class, 'reset']);
+});
 
 // Fallback API
 Route::get('/', function () {
