@@ -14,8 +14,8 @@ return new class extends Migration
         // PENTING: Tambahkan kondisi ifExists() untuk mencegah error jika kolom sudah ada
         Schema::table('users', function (Blueprint $table) {
             if (!Schema::hasColumn('users', 'role')) {
-                // Tambahkan kolom 'role' dengan nilai default 'user'
-                $table->string('role')->default('user')->after('email');
+                // Boleh kosong, sama seperti di server
+                $table->string('role')->nullable()->after('email');
             }
         });
     }

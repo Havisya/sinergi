@@ -10,7 +10,6 @@ use App\Models\LeaveQuota;
 use App\Models\PermitQuota;
 use App\Models\Schedule;
 use App\Models\User;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Schema;
@@ -22,8 +21,8 @@ use Tests\TestCase;
 /**
  * API yang dipakai aplikasi E-Presensi.
  *
- * Tabel dibuat langsung di sini (SQLite di memori) karena migrasi untuk tabel
- * karyawan, absensi, dan attendance_requests tidak ada di repository.
+ * Setiap tes membuat seluruh tabel dari migration (SQLite di memori), jadi
+ * migration yang rusak atau hilang langsung ketahuan di sini.
  */
 class MobileApiTest extends TestCase
 {
@@ -34,7 +33,7 @@ class MobileApiTest extends TestCase
         // Jangan pernah membuat tabel di database sungguhan.
         $this->assertSame(':memory:', config('database.connections.' . config('database.default') . '.database'));
 
-        $this->createTables();
+        $this->artisan('migrate')->assertExitCode(0);
         $this->travelTo('2026-12-16 07:20:00'); // Rabu
 
         foreach (['100' => 'Andi', '200' => 'Budi', '300' => 'Citra'] as $nopek => $name) {
@@ -630,69 +629,5 @@ class MobileApiTest extends TestCase
             'nopek' => $nopek, 'employee_name' => 'X', 'type' => $type, 'reason' => 'Rahasia',
             'date_from' => $date, 'date_to' => $date, 'status' => $status,
         ]);
-    }
-
-    private function createTables(): void
-    {
-        Schema::create('users', function (Blueprint $table) {
-            $table->id();
-            $table->string('nopek')->nullable();
-            $table->string('name');
-            $table->string('email')->unique();
-            $table->string('role')->nullable();
-            $table->timestamp('email_verified_at')->nullable();
-            $table->string('password');
-            $table->rememberToken();
-            $table->timestamp('last_login_at')->nullable();
-            $table->timestamps();
-        });
-        Schema::create('karyawan', function (Blueprint $table) {
-            $table->id();
-            $table->string('nopek')->unique();
-            $table->string('name');
-            $table->string('position');
-            foreach (['category', 'func', 'work_system', 'schedule', 'status'] as $column) {
-                $table->string($column)->nullable();
-            }
-            $table->timestamps();
-        });
-        Schema::create('absensi', function (Blueprint $table) {
-            $table->id();
-            $table->string('nip')->index();
-            $table->dateTime('clock_in_time');
-            $table->dateTime('clock_out_time')->nullable();
-            $table->string('status')->default('Hadir');
-            $table->string('device_id')->nullable();
-            $table->string('alasan_koreksi')->nullable();
-            $table->string('status_koreksi')->nullable();
-            $table->timestamps();
-        });
-        Schema::create('attendance_requests', function (Blueprint $table) {
-            $table->id();
-            $table->string('nopek');
-            $table->string('employee_name');
-            $table->date('date_from');
-            $table->date('date_to');
-            $table->string('type');
-            $table->string('reason');
-            $table->text('details')->nullable();
-            $table->string('status')->default('Pending');
-            $table->boolean('quota_deducted')->default(false);
-            $table->timestamps();
-        });
-
-        foreach ([
-            '2025_10_13_030914_create_schedules_table',
-            '2025_10_15_012321_create_overtimes_table',
-            '2025_10_20_024425_create_leave_quotas_table',
-            '2025_10_20_093959_create_permit_quotas_table',
-            '2025_11_14_045301_add_schedule_name_to_schedules_table',
-            '2025_10_23_041939_create_personal_access_tokens_table',
-            '2025_10_23_085819_create_activity_logs_table',
-            '2026_12_20_000000_create_attendance_evidences_table',
-            '2026_12_20_000001_add_attachment_and_review_to_attendance_requests_table',
-        ] as $migration) {
-            (require database_path("migrations/{$migration}.php"))->up();
-        }
     }
 }
