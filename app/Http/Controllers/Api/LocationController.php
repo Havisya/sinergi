@@ -14,11 +14,23 @@ class LocationController extends Controller
 {
     use LogsActivity; // <<< GUNAKAN TRAIT
 
+    // Titik dan radius lokasi kerja untuk absen dari aplikasi. Boleh kosong.
+    private const AREA_RULES = [
+        'latitude' => 'nullable|numeric|between:-90,90|required_with:longitude',
+        'longitude' => 'nullable|numeric|between:-180,180|required_with:latitude',
+        'radius_meters' => 'sometimes|required|integer|between:50,5000',
+    ];
+    private const AREA_MESSAGES = [
+        'latitude.*' => 'Latitude harus angka antara -90 dan 90, dan diisi bersama longitude.',
+        'longitude.*' => 'Longitude harus angka antara -180 dan 180, dan diisi bersama latitude.',
+        'radius_meters.*' => 'Radius harus antara 50 dan 5000 meter.',
+    ];
+
     // GET /api/settings/locations (DIBIARKAN SAMA)
     public function index()
     {
         try {
-             $locations = Location::all(['id', 'name', 'address']);
+             $locations = Location::all(['id', 'name', 'address', 'latitude', 'longitude', 'radius_meters']);
              return response()->json($locations);
         } catch (\Exception $e) {
             Log::error("Location Fetch Critical Error: " . $e->getMessage() . " di baris " . $e->getLine());
@@ -32,7 +44,7 @@ class LocationController extends Controller
         $validated = $request->validate([
             'name' => 'required|string|max:255',
             'address' => 'nullable|string',
-        ]);
+        ] + self::AREA_RULES, self::AREA_MESSAGES);
 
         $location = Location::create($validated);
 
@@ -58,7 +70,7 @@ class LocationController extends Controller
                  'address' => 'nullable|string',
                  // Tambahkan rule unique jika kolom name harus unik
                  // 'name' => ['required', Rule::unique('locations')->ignore($id)],
-            ]);
+            ] + self::AREA_RULES, self::AREA_MESSAGES);
 
             $location->update($request->all());
 
@@ -67,6 +79,8 @@ class LocationController extends Controller
             // ---------------------
 
             return response()->json(['message' => 'Data lokasi berhasil diperbarui!']);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            throw $e; // 422 dengan pesan per kolom
         } catch (\Illuminate\Database\Eloquent\ModelNotFoundException $e) {
             return response()->json(['message' => 'Lokasi tidak ditemukan.'], 404);
         } catch (\Exception $e) {

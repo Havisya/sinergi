@@ -6,6 +6,8 @@ use App\Models\Schedule;
 use App\Models\Overtime;
 use App\Models\AttendanceEvidence;
 use App\Models\AttendanceRequest;
+use App\Models\KunjunganDinas;
+use App\Models\Location;
 use Illuminate\Http\Request;
 use Carbon\Carbon;
 use Carbon\CarbonPeriod;
@@ -540,6 +542,9 @@ private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter
                 ->where('clock_in_time', '<=', $endDate->copy()->endOfDay())
                 ->get();
 
+            $outsideIds = AttendanceEvidence::whereIn('absensi_id', $absensi->pluck('id'))
+                ->where('outside_work_area', true)->pluck('absensi_id')->flip();
+
             $attendanceData = [];
             $processedKeys = [];
 
@@ -582,6 +587,7 @@ private function getFilteredAttendanceData(Request $request, $ignoreStatusFilter
                     'status' => $finalDisplayStatus,
                     'status_in' => $attendanceStatuses['status_in'],
                     'status_out' => $attendanceStatuses['status_out'],
+                    'outside_work_area' => $outsideIds->has($record->id),
                     'source' => 'ABSENSI'
                 ];
 
@@ -1174,7 +1180,49 @@ $finalRecapData = collect($recapMap)
             'check_in_at' => $absensi?->clock_in_time?->toIso8601String(),
             'check_out_at' => $absensi?->clock_out_time?->toIso8601String(),
             'attendance_status_label' => $absensi ? str_replace(' | ', ', ', $absensi->status) : null,
+            // Supaya aplikasi bisa memberi tahu sebelum foto diambil.
+            'work_area' => [
+                'exempt' => $this->isOnDuty($nopek, $now),
+                'locations' => Location::workAreas()->get(['name', 'latitude', 'longitude', 'radius_meters']),
+            ],
         ];
+    }
+
+    /** Punya Kunjungan Dinas pada hari ini atau pada jadwal yang sedang berjalan. */
+    private function isOnDuty(string $nopek, Carbon $now): bool
+    {
+        $clockIn = $this->currentAttendance($nopek, $now)?->clock_in_time;
+
+        return KunjunganDinas::where('nopek', $nopek)
+            ->whereIn('date', [$now->toDateString(), $this->scheduleDateOf($now), $this->scheduleDateOf($clockIn ?? $now)])
+            ->exists();
+    }
+
+    /**
+     * Jarak ke lokasi kerja terdekat. Di luar radius absen ditolak, kecuali
+     * pegawai sedang dinas: absennya diterima dengan tanda.
+     */
+    private function checkWorkArea(string $nopek, float $latitude, float $longitude, float $accuracy): array
+    {
+        $nearest = Location::workAreas()->get()
+            ->map(fn (Location $location) => [$location->distanceTo($latitude, $longitude), $location->radius_meters])
+            ->sortBy(fn ($area) => $area[0] - $area[1])
+            ->first();
+        // Selama belum ada lokasi berkoordinat, absen tidak dibatasi.
+        if (!$nearest) return ['distance_meters' => null, 'outside_work_area' => false];
+
+        [$distance, $radius] = $nearest;
+        $outside = $distance > $radius;
+        if ($outside && !$this->isOnDuty($nopek, Carbon::now())) {
+            $text = $distance < 1000
+                ? ceil($distance) . ' m'
+                : number_format($distance / 1000, 1, ',', '.') . ' km';
+            $this->logActivity('TOLAK', "Presensi {$nopek} ditolak: {$text} dari lokasi kerja (batas {$radius} m).", 'Presensi');
+            abort(422, "Anda berada sekitar {$text} dari lokasi kerja. Absen hanya bisa dalam jarak {$radius} m."
+                . ($accuracy > 100 ? ' Lokasi GPS kurang akurat; coba lagi di area terbuka.' : ''));
+        }
+
+        return ['distance_meters' => (int) ceil($distance), 'outside_work_area' => $outside];
     }
 
     /** Endpoint: POST /api/attendance/check-in (multipart, dengan foto dan lokasi) */
@@ -1219,9 +1267,16 @@ $finalRecapData = collect($recapMap)
             ], 422);
         }
 
+        $area = $this->checkWorkArea(
+            $nopek,
+            (float) $evidence['latitude'],
+            (float) $evidence['longitude'],
+            (float) $evidence['accuracy']
+        );
+
         $photoPath = null;
         try {
-            return DB::transaction(function () use ($request, $type, $nopek, $evidence, &$photoPath) {
+            return DB::transaction(function () use ($request, $type, $nopek, $evidence, $area, &$photoPath) {
                 // Satu per satu untuk tiap pegawai, supaya ketukan ganda tidak tercatat dua kali.
                 Karyawan::where('nopek', $nopek)->lockForUpdate()->first();
 
@@ -1241,6 +1296,8 @@ $finalRecapData = collect($recapMap)
                     'latitude' => $evidence['latitude'],
                     'longitude' => $evidence['longitude'],
                     'accuracy' => $evidence['accuracy'],
+                    'distance_meters' => $area['distance_meters'],
+                    'outside_work_area' => $area['outside_work_area'],
                     'photo_path' => $photoPath,
                     'location_recorded_at' => $this->deviceTime($evidence['location_recorded_at']),
                     'photo_taken_at' => $this->deviceTime($evidence['photo_taken_at']),
@@ -1304,6 +1361,7 @@ $finalRecapData = collect($recapMap)
             $record = $isRequest ? null : $records->get($row['id']);
             $statusIn = $row['status_in'] ?? '';
             $label = $isRequest ? $row['type'] : str_replace(' | ', ', ', $row['status']);
+            if ($row['outside_work_area'] ?? false) $label .= ', Di luar lokasi';
 
             return [
                 'date' => $row['date'],

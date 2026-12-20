@@ -16,6 +16,8 @@ class AttendanceEvidence extends Model
         'latitude',
         'longitude',
         'accuracy',
+        'distance_meters',
+        'outside_work_area',
         'photo_path',
         'location_recorded_at',
         'photo_taken_at',
@@ -24,6 +26,7 @@ class AttendanceEvidence extends Model
     protected $hidden = ['photo_path'];
 
     protected $casts = [
+        'outside_work_area' => 'boolean',
         'location_recorded_at' => 'datetime',
         'photo_taken_at' => 'datetime',
     ];

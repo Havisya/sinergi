@@ -6,7 +6,9 @@ use App\Models\Absensi;
 use App\Models\AttendanceEvidence;
 use App\Models\AttendanceRequest;
 use App\Models\Karyawan;
+use App\Models\KunjunganDinas;
 use App\Models\LeaveQuota;
+use App\Models\Location;
 use App\Models\PermitQuota;
 use App\Models\Schedule;
 use App\Models\User;
@@ -318,7 +320,7 @@ class MobileApiTest extends TestCase
 
         $this->assertSame(['in', 'out'], AttendanceEvidence::orderBy('id')->pluck('type')->all());
         $evidence = AttendanceEvidence::first();
-        $this->assertEqualsWithDelta(1.0456123, (float) $evidence->latitude, 0.0000001);
+        $this->assertEqualsWithDelta(0.5511, (float) $evidence->latitude, 0.0000001);
         $this->assertSame('2026-12-16 07:19:30', $evidence->photo_taken_at->toDateTimeString()); // dari 00:19:30Z
         $this->assertCount(2, Storage::disk('local')->allFiles());
 
@@ -350,6 +352,92 @@ class MobileApiTest extends TestCase
         $this->assertSame(0, Absensi::count());
         $this->assertSame([], Storage::disk('local')->allFiles());
         $this->assertDatabaseHas('activity_logs', ['action' => 'TOLAK']);
+    }
+
+    public function test_outside_the_work_area_is_refused(): void
+    {
+        Storage::fake('local');
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/attendance/today')
+            ->assertJsonPath('data.work_area.exempt', false)
+            ->assertJsonPath('data.work_area.locations.0.latitude', 0.551013)
+            ->assertJsonPath('data.work_area.locations.0.longitude', 101.461516)
+            ->assertJsonPath('data.work_area.locations.0.radius_meters', 200);
+
+        // 0,0018 derajat lintang = 200,2 m.
+        $this->post('/api/attendance/check-in', ['latitude' => '0.552813', 'longitude' => '101.461516'] + $this->evidence())
+            ->assertStatus(422)
+            ->assertJsonPath('message', 'Anda berada sekitar 201 m dari lokasi kerja. Absen hanya bisa dalam jarak 200 m.');
+        $message = $this->post('/api/attendance/check-in', ['latitude' => '0.5', 'accuracy' => '900'] + $this->evidence())
+            ->assertStatus(422)->json('message');
+        $this->assertStringContainsString('5,7 km', $message);
+        $this->assertStringContainsString('kurang akurat', $message);
+        $this->assertSame(0, Absensi::count());
+        $this->assertSame([], Storage::disk('local')->allFiles());
+
+        // 199 m masih diterima; absen pulang diperiksa juga.
+        $this->post('/api/attendance/check-in', ['latitude' => '0.552803', 'longitude' => '101.461516'] + $this->evidence())
+            ->assertStatus(201);
+        $this->assertSame(200, AttendanceEvidence::first()->distance_meters);
+        $this->assertFalse(AttendanceEvidence::first()->outside_work_area);
+        $this->travelTo('2026-12-16 16:05:00');
+        $this->post('/api/attendance/check-out', ['latitude' => '0.56'] + $this->evidence())->assertStatus(422);
+        $this->post('/api/attendance/check-out', $this->evidence())->assertStatus(201);
+        $this->history('2026-12-16')->assertJsonPath('data.days.0.status_label', 'Tepat Waktu');
+    }
+
+    public function test_official_trip_is_accepted_outside_with_a_mark(): void
+    {
+        Storage::fake('local');
+        $trip = KunjunganDinas::create(['nopek' => '200', 'name' => 'Budi', 'date' => '2026-12-16', 'destination' => 'Dumai']);
+        $this->actAs('pekerja', '100');
+        $dumai = ['latitude' => '1.68', 'longitude' => '101.45'] + $this->evidence();
+
+        $this->post('/api/attendance/check-in', $dumai)->assertStatus(422); // dinas milik orang lain
+        $trip->update(['nopek' => '100', 'date' => '2026-12-17']);
+        $this->post('/api/attendance/check-in', $dumai)->assertStatus(422); // dinasnya besok
+        $trip->update(['date' => '2026-12-16']);
+
+        $this->post('/api/attendance/check-in', $dumai)
+            ->assertStatus(201)->assertJsonPath('data.work_area.exempt', true);
+        $this->assertTrue(AttendanceEvidence::first()->outside_work_area);
+        $this->assertGreaterThan(100000, AttendanceEvidence::first()->distance_meters);
+        $this->history('2026-12-16')
+            ->assertJsonPath('data.days.0.status', 'tepat_waktu')
+            ->assertJsonPath('data.days.0.status_label', 'Tepat Waktu, Belum Keluar, Di luar lokasi');
+
+        $this->actAs('admin', null);
+        $this->getJson('/api/absensi?start_date=2026-12-16&end_date=2026-12-16')
+            ->assertOk()->assertJsonFragment(['nopek' => '100', 'outside_work_area' => true]);
+    }
+
+    public function test_admin_can_manage_the_work_area(): void
+    {
+        Storage::fake('local');
+        $this->actAs('admin', null);
+        $url = '/api/settings/locations';
+        $id = Location::firstOrFail()->id;
+
+        // Web yang hanya mengirim nama dan alamat tidak menghapus titiknya.
+        $this->putJson("{$url}/{$id}", ['name' => 'Kantor', 'address' => 'Jl. A'])->assertOk();
+        $this->getJson($url)->assertJsonPath('0.latitude', 0.551013)->assertJsonPath('0.name', 'Kantor');
+
+        foreach ([['latitude' => 91, 'longitude' => 1], ['latitude' => 1], ['radius_meters' => 5], ['radius_meters' => null]] as $bad) {
+            $this->putJson("{$url}/{$id}", ['name' => 'Kantor'] + $bad)->assertStatus(422);
+        }
+        $this->postJson($url, ['name' => 'Dumai', 'address' => 'Jl. B', 'latitude' => 1.68, 'longitude' => 101.45, 'radius_meters' => 300])
+            ->assertStatus(201);
+        $this->postJson($url, ['name' => 'Tanpa titik', 'address' => 'Jl. C'])->assertStatus(201);
+
+        $this->actAs('pekerja', '100');
+        $this->getJson('/api/attendance/today')->assertJsonCount(2, 'data.work_area.locations');
+        $this->post('/api/attendance/check-in', ['latitude' => '1.6802', 'longitude' => '101.45'] + $this->evidence())
+            ->assertStatus(201); // dekat lokasi kedua
+
+        // Tanpa satu pun titik, absen tidak dibatasi.
+        Location::query()->update(['latitude' => null, 'longitude' => null]);
+        $this->actAs('pekerja', '200');
+        $this->post('/api/attendance/check-in', ['latitude' => '-6.2'] + $this->evidence())->assertStatus(201);
     }
 
     public function test_attendance_is_not_saved_when_the_evidence_fails(): void
@@ -592,7 +680,7 @@ class MobileApiTest extends TestCase
     private function evidence(): array
     {
         return [
-            'latitude' => '1.0456123', 'longitude' => '101.4502211', 'accuracy' => '8.5', 'is_mocked' => '0',
+            'latitude' => '0.5511', 'longitude' => '101.4616', 'accuracy' => '8.5', 'is_mocked' => '0',
             'location_recorded_at' => '2026-12-16T07:19:00+07:00', 'photo_taken_at' => '2026-12-16T00:19:30Z',
             'photo' => UploadedFile::fake()->image('presensi.jpg'),
         ];
@@ -611,6 +699,11 @@ class MobileApiTest extends TestCase
     private function actAs(string $role, ?string $nopek): void
     {
         Sanctum::actingAs($this->user($role, $nopek));
+    }
+
+    private function history(string $date)
+    {
+        return $this->getJson("/api/attendance/history?start_date={$date}&end_date={$date}")->assertOk();
     }
 
     private function assertState(string $state)
